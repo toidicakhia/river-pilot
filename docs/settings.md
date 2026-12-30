@@ -20,6 +20,8 @@ after a rollback.
 | File | What it holds |
 | --- | --- |
 | `config.toml` | Providers, the default model and effort, the default working folder, `[harness]` and other core settings ([Connect a model](providers.md)) |
+| `compaction.toml` | Cap on the automatic compaction trigger for persistent threads ([Context and compaction](using-river-pilot.md#context-and-compaction)) |
+| `mcp.toml` | Model Context Protocol servers whose tools agents may call ([MCP servers](mcp.md)) |
 | `hosts.toml` | The hosts this one links to, and the default host ([Hosts](hosts.md)) |
 | `iroh-hosts.toml` | Opt-in host-to-host SSH routes over Iroh and inbound allowed computers ([Reaching hosts over Iroh](hosts.md#reaching-hosts-over-iroh)) |
 | `shared-hosts.toml` | The hosts that are shared daemons, kept out of `hosts.toml` so that an older River Pilot, which reads only that file, never links to one as a trusted host |

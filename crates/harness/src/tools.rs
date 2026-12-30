@@ -205,6 +205,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait Host: Send + Sync {
     fn specs(&self) -> Vec<Spec>;
+    /// Called by the coordinator before it reads `specs`, so a host can
+    /// prepare asynchronous tools that `specs` then lists synchronously.
+    fn prepare_tools(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     /// `input_id` identifies the user message seen by the originating model call, even after a steer.
     fn call<'a>(
         &'a self,

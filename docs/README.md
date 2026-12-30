@@ -24,6 +24,7 @@
   iOS simulator (Xcode) or an Android emulator (Android SDK), and the
   `simulator` tool for agents
 - [Web search](web-search.md)
+- [MCP servers](mcp.md): tools from Model Context Protocol servers you configure in `mcp.toml`
 - [Interactive HTML previews](interactive-pages.md): sandboxed HTML preview
   isolation and opt-in page-to-thread replies
 - [Custom HTTP share destinations](byo-http-sharing.md): endpoint contract,

@@ -563,6 +563,33 @@ fn compaction_cap_defaults_off_and_lives_in_its_own_file() {
 }
 
 #[test]
+fn compaction_settings_patch_under_harness_and_preserve_neighbors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs_err::write(
+        &path,
+        "defaultModel = \"gpt-5.5\"\n[harness]\ncompactionThreshold = 0.8\nslurpMs = 7\n",
+    )
+    .unwrap();
+    let patched = patch_file(
+        &path,
+        json!({"harness": {"compactionThreshold": 0.9, "compactionKeepTokens": 40_000}}),
+    )
+    .unwrap();
+    assert_eq!(patched.harness.compaction_threshold, 0.9);
+    assert_eq!(patched.harness.compaction_keep_tokens, 40_000);
+    assert_eq!(
+        patched.harness.slurp_ms, 7,
+        "neighbors in [harness] survive"
+    );
+    let reloaded = load(&path).unwrap();
+    assert_eq!(reloaded.harness.compaction_threshold, 0.9);
+    assert_eq!(reloaded.harness.compaction_keep_tokens, 40_000);
+    assert_eq!(reloaded.harness.compaction_keep_messages, 4);
+    assert_eq!(reloaded.harness.reserved_output_tokens, 20_000);
+}
+
+#[test]
 fn ticks_toml_sets_the_backoff_cap_and_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

@@ -29,7 +29,9 @@ to the plan's service, which passes them to its search provider: [Search with
 your River Pilot plan](web-search.md#search-with-your-river-pilot-plan)), memory,
 linked hosts (direct SSH by
 default; optional Iroh routing is off until enabled, see [Host links over
-Iroh](#host-links-over-iroh)), phones (off
+Iroh](#host-links-over-iroh)), MCP servers (only servers you configure in
+`mcp.toml`, which receive a tool call's arguments and return its result; see
+[MCP servers](mcp.md)), phones (off
 until you let them connect; see [Phones](#phones)), and the archive folder,
 plus GitHub through your own `gh` (listed alongside them). Under "Data on this machine" it also says
 what River Pilot keeps locally, including, for phones, the keys they check this

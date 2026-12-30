@@ -658,6 +658,15 @@ as other threads. Set `persistentCompactionMaxTokens` in `compaction.toml` to
 cap that trigger for persistent threads (for example `180000`); `0` or an
 absent key leaves it uncapped.
 
+**Settings → Agent → Compaction** adjusts the automatic trigger and what stays
+verbatim: the share of the context window (`compactionThreshold`, 80% by
+default; manual only when off), the tokens kept for the reply
+(`reservedOutputTokens`, 20,000), and the recent context kept after compaction
+(`compactionKeepTokens`, 20,000, and `compactionKeepMessages`, 4; the
+`persistentCompaction*` values apply to persistent threads). They live in the
+`[harness]` table of `config.toml`; a change applies to each thread on its
+next turn. The persistent trigger cap above is set in `compaction.toml`.
+
 `ticks.toml` sets how persistent threads tick:
 
 ```toml
@@ -692,10 +701,16 @@ messages stay intact. Very short histories may have nothing eligible to compact.
   from its last compaction, however long the thread is, and its compactions
   rebuild from what it loaded plus everything after it.
   River Pilot clears bulky tool activity and reasoning before asking for a summary, and
-  often needs no summary at all. Recent conversation is kept when it fits; older
-  content can be trimmed to stay within the budget. Saved history remains intact.
+  often needs no summary at all. When the model summarizes, it reads tool output
+  verbatim as long as the request fits its budget, clearing the oldest tool
+  output first; cleared tool output keeps the path of its full capture file.
+  Recent conversation is kept when it fits — including the newest tool calls of
+  one long turn — and older content can be trimmed to stay within the budget.
+  Saved history remains intact.
 
 Compaction is lossy: re-read files and reload skills when exact details matter.
+The full transcript stays saved: `read_thread` with `view=transcript` pages back
+over earlier messages and tool results, and compaction notices name it.
 
 Claude's HTTP `prompt is too long` error triggers one compact-and-retry attempt.
 A thread that failed on an oversized tool result in an older build needs to

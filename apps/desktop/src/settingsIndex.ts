@@ -22,6 +22,7 @@ export const SETTINGS_INDEX = [
       'Model',
       'Permissions',
       'Messages',
+      'Compaction',
       'Web search',
       'Serper',
       'Memory',

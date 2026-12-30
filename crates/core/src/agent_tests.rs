@@ -617,6 +617,53 @@ fn persistent_compaction_trigger_caps_large_windows_and_respects_overrides() -> 
 }
 
 #[test]
+fn compaction_setting_changes_start_a_new_session() -> Result<()> {
+    let (_root, store, id) = store()?;
+    let mut config = Config::default();
+    let mut thread = store.thread(&id)?;
+    thread.model = String::new();
+    config.default_model = "gpt-5.5".into();
+    let shape = crate::agent::TurnShape::of(&thread, &config);
+    for change in [
+        |c: &mut Config| c.harness.compaction_threshold = 0.9,
+        |c: &mut Config| c.harness.compaction_keep_tokens = 40_000,
+        |c: &mut Config| c.harness.compaction_keep_messages = 8,
+        |c: &mut Config| c.harness.persistent_compaction_keep_tokens = 12_000,
+        |c: &mut Config| c.harness.persistent_compaction_keep_messages = 3,
+        |c: &mut Config| c.harness.reserved_output_tokens = 8_000,
+    ] {
+        let mut changed = config.clone();
+        change(&mut changed);
+        assert_ne!(
+            shape,
+            crate::agent::TurnShape::of(&thread, &changed),
+            "a compaction budget change starts a new session with the new budget"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn editing_mcp_toml_starts_a_new_session() -> Result<()> {
+    let (_root, store, id) = store()?;
+    let mut config = Config::default();
+    let thread = store.thread(&id)?;
+    let before = crate::agent::TurnShape::of(&thread, &config);
+    assert_eq!(crate::agent::TurnShape::of(&thread, &config), before);
+    config.mcp.servers.push(crate::config::McpServer {
+        name: "docs".into(),
+        url: Some("https://example.com/mcp".into()),
+        ..crate::config::McpServer::default()
+    });
+    assert_ne!(
+        before,
+        crate::agent::TurnShape::of(&thread, &config),
+        "a new MCP server list starts a fresh session that lists its tools"
+    );
+    Ok(())
+}
+
+#[test]
 fn call_lifecycle_usage_persists_across_store_reopen() -> Result<()> {
     let (root, mut store, id) = store()?;
     let usage = Usage {

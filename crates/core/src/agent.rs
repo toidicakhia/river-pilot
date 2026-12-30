@@ -73,6 +73,18 @@ pub(crate) struct TurnShape {
     /// becoming persistent or editing `compaction.toml` starts a new session
     /// at the thread's next turn.
     compaction_max_tokens: Option<u64>,
+    /// The rest of the compaction budget from `config.harness`: editing a
+    /// compaction setting starts a new session at the thread's next turn so
+    /// the loop's budget follows what Settings shows.
+    compaction_threshold: f64,
+    compaction_keep_tokens: u64,
+    compaction_keep_messages: usize,
+    persistent_compaction_keep_tokens: u64,
+    persistent_compaction_keep_messages: usize,
+    reserved_output_tokens: u64,
+    /// Fingerprint of `mcp.toml`; editing it starts a new session at the
+    /// thread's next turn so the new servers' tools are listed.
+    mcp: u64,
     /// Whether this session is isolated for an external-team turn (no global
     /// `AGENTS.md`, no user skills, no owner workspace/instructions/scratchpad,
     /// no personal memory, no provider-hosted `web_search`). Flipping between
@@ -106,6 +118,13 @@ impl TurnShape {
             release_after: release_after(thread),
             sampling_steer: config.steering.sampling_steer(model),
             compaction_max_tokens: compaction_max_tokens(thread, &config.compaction),
+            compaction_threshold: config.harness.compaction_threshold,
+            compaction_keep_tokens: config.harness.compaction_keep_tokens,
+            compaction_keep_messages: config.harness.compaction_keep_messages,
+            persistent_compaction_keep_tokens: config.harness.persistent_compaction_keep_tokens,
+            persistent_compaction_keep_messages: config.harness.persistent_compaction_keep_messages,
+            reserved_output_tokens: config.harness.reserved_output_tokens,
+            mcp: config.mcp.revision(),
             external_team: false,
             hosted_session: None,
         }
@@ -3827,6 +3846,20 @@ impl Host for RiverPilotHost {
         }
     }
 
+    fn prepare_tools(&self) -> river_pilot_harness::tools::BoxFuture<'_, ()> {
+        if self.external_team
+            || self.published
+            || self.memory_agent
+            || self.session_profile.as_ref().is_some_and(|profile| {
+                profile.isolated || profile.read_only || profile.allowed_builtin_tools.is_some()
+            })
+        {
+            return Box::pin(async {});
+        }
+        let core = self.core.clone();
+        Box::pin(async move { crate::mcp::prepare(&core).await })
+    }
+
     fn specs(&self) -> Vec<Spec> {
         if self.external_team {
             let allowed: Vec<String> = crate::team_sharing::EXTERNAL_TEAM_ALLOWED_TOOLS
@@ -3886,6 +3919,16 @@ impl Host for RiverPilotHost {
         }
         if !crate::team_sharing::tool::tool_available(&self.core) {
             specs.retain(|s| s.name != crate::tools::TEAM_SHARE);
+        }
+        if !self.published
+            && !self.memory_agent
+            && !restrict_builtins
+            && !self
+                .session_profile
+                .as_ref()
+                .is_some_and(|profile| profile.isolated || profile.read_only)
+        {
+            specs.extend(crate::mcp::specs(&self.core));
         }
         specs
     }
@@ -3978,6 +4021,19 @@ impl Host for RiverPilotHost {
                             arguments,
                         )
                         .await;
+                }
+                if !self.memory_agent
+                    && !restricted_plugins
+                    && !self.published
+                    && !self
+                        .session_profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.isolated || profile.read_only)
+                    && name.starts_with(crate::mcp::TOOL_PREFIX)
+                    && let Some(result) =
+                        crate::mcp::call(&self.core, name, arguments.clone()).await
+                {
+                    return result;
                 }
                 let definition = crate::tools::definition(name)?;
                 if definition.operation == "notify_user" {

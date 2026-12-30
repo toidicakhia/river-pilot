@@ -1013,6 +1013,7 @@ pub fn spawn(
         peer_wake: peer_wake.clone(),
     };
     tokio::spawn(async move {
+        host.prepare_tools().await;
         let discovery = executor
             .discover(&settings.cwd)
             .await
