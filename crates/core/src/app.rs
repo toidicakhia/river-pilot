@@ -76,6 +76,8 @@ pub struct State {
     pub linked_sign_ins: Arc<crate::linked_sign_in::LinkedSignIns>,
     /// The `web_search` tool's key, client, and daily counts.
     pub web_search: crate::web_search::WebSearch,
+    /// Connected MCP servers and the tools they publish (`crate::mcp`).
+    pub mcp: crate::mcp::Mcp,
     /// Opt-in agent memory (`crate::memory`); open whether or not it is on,
     /// since turning it off keeps the store.
     pub memory: Arc<crate::memory::Memory>,
@@ -245,6 +247,7 @@ impl State {
             sign_ins,
             linked_sign_ins: Arc::default(),
             web_search,
+            mcp: crate::mcp::Mcp::default(),
             memory,
             catalog: crate::providers::Catalog::new(accounts)
                 .keeping_listing(install.root.join(crate::saved_listing::FILE)),

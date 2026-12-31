@@ -243,6 +243,11 @@ pub struct Config {
     /// rollback-compatible `config.toml` schema.
     #[serde(skip)]
     pub compaction: Compaction,
+    /// Model Context Protocol servers from `mcp.toml`, never in the strict,
+    /// rollback-compatible `config.toml` schema and never sent to clients
+    /// (it may carry tokens).
+    #[serde(skip)]
+    pub mcp: Mcp,
     /// Safety-net tick settings from `ticks.toml`, never in the strict,
     /// rollback-compatible `config.toml` schema.
     #[serde(skip)]
@@ -375,6 +380,74 @@ impl Compaction {
     /// disabled (`None` or `Some(0)`).
     pub fn persistent_max_tokens(self) -> Option<u64> {
         self.persistent_compaction_max_tokens.filter(|&max| max > 0)
+    }
+}
+
+/// User-configured Model Context Protocol servers from `mcp.toml` beside
+/// `config.toml`. An empty list (the default) offers no MCP tools. Kept out
+/// of `config.toml` and never sent to clients, since env values and headers
+/// may hold credentials.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Mcp {
+    pub servers: Vec<McpServer>,
+}
+
+/// One MCP server: either a stdio program (`command`, `args`, `env`, `cwd`)
+/// or a streamable HTTP endpoint (`url`, `headers`). `enabled` defaults to
+/// true.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpServer {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<String>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for McpServer {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+impl Mcp {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("mcp.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+
+    /// A stable fingerprint of the configured servers, so a session that
+    /// started under one `mcp.toml` is replaced once the file changes.
+    pub fn revision(&self) -> u64 {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
     }
 }
 
@@ -1979,6 +2052,7 @@ impl Default for Config {
             worktree_timeout: WorktreeTimeout::default(),
             steering: Steering::default(),
             compaction: Compaction::default(),
+            mcp: Mcp::default(),
             ticks: Ticks::default(),
             http: Http::default(),
             archive_directory: String::new(),
@@ -2632,6 +2706,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
     config.compaction = Compaction::load(path)?;
+    config.mcp = Mcp::load(path)?;
     config.ticks = Ticks::load(path)?;
     config.http = Http::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
@@ -4797,6 +4872,7 @@ impl WatchedSettings {
                 crate::iroh_hosts::links_path_beside(path),
                 Steering::path(path),
                 Compaction::path(path),
+                Mcp::path(path),
                 Ticks::path(path),
                 Http::path(path),
                 provider_headers_path(path),

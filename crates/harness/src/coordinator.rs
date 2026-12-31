@@ -1573,6 +1573,7 @@ pub fn spawn(
         active_model: active_model.clone(),
     };
     tokio::spawn(async move {
+        host.prepare_tools().await;
         let discovery = executor
             .discover(&settings.cwd)
             .await

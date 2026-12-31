@@ -525,6 +525,14 @@ export function Settings({
       }}
     />
   );
+  const compactionThreshold = Number(
+    edits.get('harness.compactionThreshold')?.value ?? config.harness.compactionThreshold,
+  );
+  const compactionThresholdOptions = [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95];
+  if (compactionThreshold > 0 && !compactionThresholdOptions.includes(compactionThreshold)) {
+    compactionThresholdOptions.push(compactionThreshold);
+  }
+  compactionThresholdOptions.sort((a, b) => a - b);
   const capabilities = useContext(DaemonCapabilities);
   const isSharedClient = sharedClient ?? Boolean(updates.status?.clientOnly);
   const failRef = useRef(fail);
@@ -1227,6 +1235,114 @@ export function Settings({
                       </p>
                     </>
                   )}
+                </SettingsGroup>
+                <SettingsGroup title="Compaction">
+                  <label>
+                    <span>Compact at</span>
+                    <select
+                      aria-label="Compact at share of the context window"
+                      data-search="harness.compactionThreshold compaction threshold automatic trigger percent window when"
+                      value={String(compactionThreshold)}
+                      onChange={(event) =>
+                        set(['harness', 'compactionThreshold'], Number(event.target.value))
+                      }
+                    >
+                      <option value="0">Manual only (/compact)</option>
+                      {compactionThresholdOptions.map((value) => (
+                        <option key={value} value={value}>
+                          {Math.round(value * 100)}% of the context window
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <p className="muted">
+                    Automatic compaction runs when a thread&apos;s context reaches this share of its
+                    window, less the room kept for the reply below. Manual /compact and the compact
+                    tool always work.
+                  </p>
+                  <label>
+                    <span>Room kept for the reply (tokens)</span>
+                    {text(
+                      ['harness', 'reservedOutputTokens'],
+                      config.harness.reservedOutputTokens,
+                      Number,
+                      {
+                        'aria-label': 'Tokens reserved for the model reply',
+                        type: 'number',
+                        min: 0,
+                        step: 1000,
+                      },
+                    )}
+                  </label>
+                  <label>
+                    <span>Keep recent context (tokens)</span>
+                    {text(
+                      ['harness', 'compactionKeepTokens'],
+                      config.harness.compactionKeepTokens,
+                      Number,
+                      {
+                        'aria-label': 'Recent context tokens kept verbatim after compaction',
+                        type: 'number',
+                        min: 0,
+                        step: 1000,
+                      },
+                    )}
+                  </label>
+                  <label>
+                    <span>Keep recent messages</span>
+                    {text(
+                      ['harness', 'compactionKeepMessages'],
+                      config.harness.compactionKeepMessages,
+                      Number,
+                      {
+                        'aria-label': 'Recent messages kept verbatim after compaction',
+                        type: 'number',
+                        min: 0,
+                        step: 1,
+                      },
+                    )}
+                  </label>
+                  <p className="muted">
+                    After compaction this much recent conversation stays verbatim; older turns are
+                    summarized or have bulky tool output cleared. Changes apply to each thread on
+                    its next turn.
+                  </p>
+                  <SettingsMore>
+                    <label>
+                      <span>Persistent threads: keep recent context (tokens)</span>
+                      {text(
+                        ['harness', 'persistentCompactionKeepTokens'],
+                        config.harness.persistentCompactionKeepTokens,
+                        Number,
+                        {
+                          'aria-label': 'Recent context tokens kept verbatim on persistent threads',
+                          type: 'number',
+                          min: 0,
+                          step: 1000,
+                        },
+                      )}
+                    </label>
+                    <label>
+                      <span>Persistent threads: keep recent messages</span>
+                      {text(
+                        ['harness', 'persistentCompactionKeepMessages'],
+                        config.harness.persistentCompactionKeepMessages,
+                        Number,
+                        {
+                          'aria-label': 'Recent messages kept verbatim on persistent threads',
+                          type: 'number',
+                          min: 0,
+                          step: 1,
+                        },
+                      )}
+                    </label>
+                    <p className="muted">
+                      Persistent threads keep their durable state in the scratchpad, so compaction
+                      can keep less of their conversation verbatim. To cap their automatic trigger
+                      on a large context window, set persistentCompactionMaxTokens in
+                      compaction.toml beside config.toml.
+                    </p>
+                  </SettingsMore>
                 </SettingsGroup>
                 {config.webSearchMode && (
                   <SearchModeSettings

@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use crate::{
     context::{Durable, is_running_placeholder},
     coordinator::prompt_hashes,
-    item::{Content, FunctionCall, Item, Message, ReasoningSource, Role},
+    item::{Content, FunctionCall, FunctionCallOutput, Item, Message, ReasoningSource, Role},
     responses::{
         Request, ResponsesClient, Routing, StreamEvent, Usage, is_visible_added, is_visible_done,
         starts_item,
@@ -20,8 +20,11 @@ pub const PROTECTED_RECENT_OUTPUTS: usize = 2;
 /// Most a compacted head may hold. It is re-sent on every later model call, so
 /// it is bounded on its own rather than by the context window.
 pub const MAX_HEAD_TOKENS: u64 = 100_000;
-pub const TRIM_NOTICE: &str = "Earlier tool calls, tool outputs, reasoning, and images were removed to fit the context window; the messages below are the surviving user and assistant text from those turns.";
-pub const DROP_NOTICE: &str = "Conversation before this point was dropped to fit the context window. Re-read files and re-run commands rather than assuming their earlier state.";
+pub const TRIM_NOTICE: &str = "Earlier tool calls, tool outputs, reasoning, and images were removed to fit the context window; the messages below are the surviving user and assistant text from those turns. The full transcript is kept: use read_thread with view=transcript to re-read removed messages and tool results.";
+pub const DROP_NOTICE: &str = "Conversation before this point was dropped to fit the context window. Re-read files and re-run commands rather than assuming their earlier state. The full transcript is kept: use read_thread with view=transcript to re-read dropped messages and tool results.";
+/// Appended to every compaction summary, so the model knows the removed
+/// conversation can still be read back from the thread transcript.
+pub const SUMMARY_TRANSCRIPT_HINT: &str = "Everything before this summary remains saved: use read_thread with view=transcript to re-read earlier messages and tool results when exact details matter.";
 pub const SUMMARY_PROMPT: &str = "The conversation above is being compacted. Write a summary with exactly these sections, each a heading followed by terse bullets. Preserve exact file paths, identifiers, commands, and error text; do not paraphrase them.\n\n## Task\nWhat the user asked for and the constraints given.\n\n## Decisions\nChoices made and why, including rejected alternatives.\n\n## Files and code\nEvery file read or changed, with what changed in each.\n\n## Commands and results\nCommands run and what they returned that matters.\n\n## Open questions\nAnything unresolved or awaiting the user.\n\n## Next steps\nWhat remains, in order.\n\nReply with the summary only.";
 
 #[derive(Clone, Copy, Debug)]
@@ -180,17 +183,27 @@ pub fn reasoning_tokens(encoded_len: usize) -> u64 {
 /// Index where the preserved tail begins. The tail is the shortest run of
 /// recent items holding at least `keep_tokens` and `keep_messages` user or
 /// assistant text messages, widened back to the start of a user turn so tool
-/// calls stay with their outputs. At least one full turn stays ahead of it to
-/// compact; a single-turn history compacts entirely.
+/// calls stay with their outputs. A single-turn history keeps its newest run
+/// that holds `keep_tokens` even without enough text messages (a long turn of
+/// tool calls), cut where calls stay with their outputs and signed batches
+/// stay whole. At least one item stays ahead of it to compact; a history that
+/// cannot be split without breaking a pair compacts entirely.
 pub fn tail_start(history: &[Item], budget: &Budget) -> usize {
     let mut tokens = 0;
     let mut messages = 0;
     let mut start = history.len();
+    let mut token_start = history.len();
+    let mut broke = false;
     for (index, item) in history.iter().enumerate().rev() {
         if tokens >= budget.keep_tokens && messages >= budget.keep_messages {
+            broke = true;
             break;
         }
+        let before = tokens;
         tokens += estimate_tokens(item);
+        if before < budget.keep_tokens && tokens >= budget.keep_tokens {
+            token_start = index;
+        }
         if is_text_message(item) {
             messages += 1;
         }
@@ -211,9 +224,95 @@ pub fn tail_start(history: &[Item], budget: &Budget) -> usize {
     if aligned > 0 {
         return aligned;
     }
-    match turn_starts.get(1) {
-        Some(&second) => second,
-        None => history.len(),
+    if let Some(&second) = turn_starts.get(1) {
+        return second;
+    }
+    // One turn only: prefer the shortest recent run holding `keep_tokens`,
+    // even when the turn has fewer text messages than `keep_messages`.
+    if !broke && token_start < history.len() {
+        return single_turn_tail_start(history, token_start);
+    }
+    single_turn_tail_start(history, start)
+}
+
+/// Which signing reasoning step covers each item, as `signed_after` reads
+/// the history: signed reasoning opens a batch, and the calls and assistant
+/// text after it stay in that batch until anything else comes.
+fn signed_cover(history: &[Item]) -> Vec<Option<usize>> {
+    let mut current = None;
+    let mut cover = Vec::with_capacity(history.len());
+    for (index, item) in history.iter().enumerate() {
+        match item {
+            Item::Reasoning(reasoning) => {
+                let signed = reasoning
+                    .native_step
+                    .as_ref()
+                    .is_some_and(|step| step["reasoning_details"].is_array());
+                current = signed.then_some(index);
+            }
+            Item::FunctionCall(_) => {}
+            Item::Message(message) if message.role == Role::Assistant => {}
+            _ => current = None,
+        }
+        cover.push(current);
+    }
+    cover
+}
+
+/// Start of the preserved tail inside one long turn: the tail holds whole
+/// tool call/output pairs and never opens inside a signed reasoning batch.
+/// Falls back to `history.len()` (compacting the whole turn) when no split
+/// leaves a head.
+fn single_turn_tail_start(history: &[Item], mut start: usize) -> usize {
+    if start == 0 || start >= history.len() {
+        return history.len();
+    }
+    let cover = signed_cover(history);
+    loop {
+        let mut moved = false;
+        // An output in the tail pulls its call into the tail as well.
+        let mut index = start;
+        while index < history.len() {
+            if let Item::FunctionCallOutput(output) = &history[index]
+                && let Some(call) = history[..start].iter().rposition(
+                    |item| matches!(item, Item::FunctionCall(call) if call.call_id == output.call_id),
+                )
+            {
+                start = call;
+                moved = true;
+                break;
+            }
+            index += 1;
+        }
+        if !moved
+            && let Some(opener) = cover[start]
+            && opener < start
+        {
+            start = opener;
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+    // Leading orphan outputs (a call the history no longer holds) stay in the
+    // head so the tail is always a valid sequence for the provider.
+    while start < history.len() {
+        let Item::FunctionCallOutput(output) = &history[start] else {
+            break;
+        };
+        let paired = history[start..]
+            .iter()
+            .any(|item| matches!(item, Item::FunctionCall(call) if call.call_id == output.call_id));
+        if paired {
+            break;
+        }
+        start += 1;
+    }
+    if start == 0 || start >= history.len() {
+        history.len()
+    } else {
+        start
     }
 }
 
@@ -375,7 +474,17 @@ pub fn clear_tools(head: &[Item], protect_recent: usize) -> Vec<Item> {
 }
 
 fn clear_tools_inner(head: &[Item], protect_recent: usize, keep_workspace: bool) -> Vec<Item> {
-    let protected_from = protect_recent
+    prepare_head(
+        head,
+        protect_recent,
+        keep_workspace,
+        Some(CLEAR_ABOVE_CHARS),
+    )
+}
+
+/// Index where the tool outputs `protect_recent` keeps verbatim begin.
+fn protected_output_from(head: &[Item], protect_recent: usize) -> usize {
+    protect_recent
         .checked_sub(1)
         .and_then(|nth| {
             head.iter()
@@ -385,7 +494,61 @@ fn clear_tools_inner(head: &[Item], protect_recent: usize, keep_workspace: bool)
                 .nth(nth)
                 .map(|(index, _)| index)
         })
-        .unwrap_or(head.len());
+        .unwrap_or(head.len())
+}
+
+/// Placeholder for a cleared tool output. It keeps the capture file (where
+/// the full output lives) and points at the thread transcript, so the agent
+/// can read the output again instead of guessing or re-running the call.
+fn cleared_output(output: &FunctionCallOutput) -> Item {
+    let note = match &output.capture {
+        Some(capture) => format!(
+            "[tool output cleared during compaction: {} chars; full output at {capture}]",
+            output.output.len()
+        ),
+        None => format!(
+            "[tool output cleared during compaction: {} chars. Re-run the call if the content is needed.]",
+            output.output.len()
+        ),
+    };
+    Item::FunctionCallOutput(FunctionCallOutput {
+        kind: output.kind,
+        call_id: output.call_id.clone(),
+        output: note,
+        is_error: output.is_error,
+        capture: output.capture.clone(),
+        exit_code: output.exit_code,
+    })
+}
+
+/// Placeholder for cleared call arguments; the call keeps its name and id,
+/// and the thread transcript keeps the original arguments.
+fn cleared_call(call: &FunctionCall) -> Item {
+    Item::FunctionCall(FunctionCall {
+        kind: call.kind,
+        call_id: call.call_id.clone(),
+        name: call.name.clone(),
+        arguments: json!({
+            "cleared": format!("{} chars of arguments removed during compaction", call.arguments.len())
+        })
+        .to_string(),
+        id: call.id.clone(),
+        native_step: None,
+    })
+}
+
+/// Shared transformation of a head for compaction: drops unsigned reasoning
+/// and superseded durable copies, replaces images with a note, and — when
+/// `clear_above` is set — replaces tool outputs and unsigned call arguments
+/// over that many characters with placeholders. The newest `protect_recent`
+/// tool outputs stay verbatim. Nothing is rephrased.
+fn prepare_head(
+    head: &[Item],
+    protect_recent: usize,
+    keep_workspace: bool,
+    clear_above: Option<usize>,
+) -> Vec<Item> {
+    let protected_from = protected_output_from(head, protect_recent);
     // A Chat signature covers the assistant's whole batch of calls, even
     // if text intervenes. Never clear one of its arguments independently.
     let mut signed = false;
@@ -396,31 +559,25 @@ fn clear_tools_inner(head: &[Item], protect_recent: usize, keep_workspace: bool)
         })
         .enumerate()
         .filter_map(|(index, (item, signed))| match item {
-            Item::Reasoning(reasoning) if reasoning.source() != ReasoningSource::Gemini && !signed => None,
-            Item::FunctionCallOutput(output)
-                if output.output.len() > CLEAR_ABOVE_CHARS && index < protected_from =>
+            Item::Reasoning(reasoning)
+                if reasoning.source() != ReasoningSource::Gemini && !signed =>
             {
-                Some(Item::tool_output(
-                    output.call_id.clone(),
-                    format!(
-                        "[tool output cleared during compaction: {} chars. Re-run the call if the content is needed.]",
-                        output.output.len()
-                    ),
-                    output.is_error,
-                ))
+                None
             }
-            Item::FunctionCall(call) if !signed && call.arguments.len() > CLEAR_ABOVE_CHARS && !call.id.as_deref().is_some_and(|id| id.starts_with(crate::interactions::ITEM_PREFIX)) => {
-                Some(Item::FunctionCall(FunctionCall {
-                    kind: call.kind,
-                    call_id: call.call_id.clone(),
-                    name: call.name.clone(),
-                    arguments: json!({
-                        "cleared": format!("{} chars of arguments removed during compaction", call.arguments.len())
-                    })
-                    .to_string(),
-                    id: call.id.clone(),
-                    native_step: None,
-                }))
+            Item::FunctionCallOutput(output)
+                if clear_above.is_some_and(|above| output.output.len() > above)
+                    && index < protected_from =>
+            {
+                Some(cleared_output(output))
+            }
+            Item::FunctionCall(call)
+                if clear_above.is_some_and(|above| !signed && call.arguments.len() > above)
+                    && !call
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with(crate::interactions::ITEM_PREFIX)) =>
+            {
+                Some(cleared_call(call))
             }
             Item::Message(message) if message.native_step.is_some() => Some(item.clone()),
             Item::Message(_)
@@ -433,6 +590,51 @@ fn clear_tools_inner(head: &[Item], protect_recent: usize, keep_workspace: bool)
             other => Some(other.clone()),
         })
         .collect()
+}
+
+/// The model-summarization request's input: tool outputs and call arguments
+/// stay verbatim as long as the head fits `limit`, and only the oldest ones
+/// are cleared, one item at a time, until it does. The summarizer reads what
+/// the calls returned instead of placeholders; whatever is cleared keeps its
+/// capture path in the placeholder.
+fn prepare_summary_input(head: &[Item], protect_recent: usize, limit: u64) -> Vec<Item> {
+    let mut items = prepare_head(head, protect_recent, true, None);
+    let mut total = estimate_total(&items);
+    if total > limit {
+        let protected_from = protected_output_from(&items, protect_recent);
+        let mut signed = false;
+        for (index, item) in items.iter_mut().enumerate() {
+            if total <= limit {
+                break;
+            }
+            signed = signed_after(item, signed);
+            let replacement = match item {
+                Item::FunctionCallOutput(output)
+                    if output.output.len() > CLEAR_ABOVE_CHARS && index < protected_from =>
+                {
+                    Some(cleared_output(output))
+                }
+                Item::FunctionCall(call)
+                    if !signed
+                        && call.arguments.len() > CLEAR_ABOVE_CHARS
+                        && !call
+                            .id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with(crate::interactions::ITEM_PREFIX)) =>
+                {
+                    Some(cleared_call(call))
+                }
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                let before = estimate_tokens(item);
+                let after = estimate_tokens(&replacement);
+                total = total.saturating_sub(before).saturating_add(after);
+                *item = replacement;
+            }
+        }
+    }
+    cap(bound(items, limit))
 }
 
 /// Last layer: user and assistant text only, with a note saying so.
@@ -768,10 +970,7 @@ fn plan_with_request(
         // leading Turn-1 prefix stays byte-identical to earlier cached turns,
         // while still clearing superseded instructions, memories, and
         // scratchpad copies; fallback and snapshots carry no durable copies.
-        let mut input = cap(bound(
-            clear_tools_inner(&head, protect, true),
-            budget.trigger(),
-        ));
+        let mut input = prepare_summary_input(&head, protect, budget.trigger());
         repair(&mut input, &HashSet::new());
         Summary::Model { input, fallback }
     };
@@ -1020,7 +1219,7 @@ fn extract_summary(completion: &crate::responses::Completion) -> Result<Vec<Item
         Err(anyhow!("compaction summary returned tool calls"))
     } else {
         Ok(vec![Item::user_text(format!(
-            "{SUMMARY_HEADER}\n\n{summary}"
+            "{SUMMARY_HEADER}\n\n{summary}\n\n{SUMMARY_TRANSCRIPT_HINT}"
         ))])
     }
 }
@@ -1580,8 +1779,224 @@ mod tests {
         assert_eq!(tail_start(&history, &budget(0, 3)), 8);
         assert_eq!(tail_start(&history, &budget(0, 100)), 4);
         assert_eq!(tail_start(&history, &budget(10_000, 1)), 4);
-        assert_eq!(tail_start(&turn(1, 10), &budget(0, 1)), 4);
+        assert_eq!(
+            tail_start(&turn(1, 10), &budget(0, 1)),
+            3,
+            "a single turn keeps its newest safe run as tail"
+        );
         assert_eq!(tail_start(&[], &budget(0, 1)), 0);
+    }
+
+    #[test]
+    fn one_long_turn_keeps_its_newest_tool_work_as_tail() {
+        let budget = Budget {
+            window: 200_000,
+            threshold: 0.8,
+            reserved_output_tokens: 20_000,
+            keep_tokens: 2_000,
+            keep_messages: 4,
+            max_trigger_tokens: None,
+        };
+        let mut history = vec![Item::user_text("run the long job")];
+        for n in 0..30 {
+            history.push(Item::FunctionCall(FunctionCall {
+                kind: FunctionCallTag::FunctionCall,
+                call_id: format!("call_{n}"),
+                name: "bash".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+                native_step: None,
+                id: None,
+            }));
+            history.push(Item::function_call_output(
+                format!("call_{n}"),
+                format!("output {n} {}", "x".repeat(2_000)),
+            ));
+        }
+        let start = tail_start(&history, &budget);
+        assert!(start > 1 && start < history.len(), "{start}");
+        let tail = &history[start..];
+        assert!(
+            estimate_total(tail) >= budget.keep_tokens,
+            "the tail holds at least keep_tokens"
+        );
+        for (index, item) in history.iter().enumerate().skip(start) {
+            if let Item::FunctionCallOutput(output) = item {
+                assert!(
+                    history[start..index].iter().any(|item| {
+                        matches!(item, Item::FunctionCall(call) if call.call_id == output.call_id)
+                    }),
+                    "an output stays with its call: {index}"
+                );
+            }
+        }
+        let output = match &tail[1] {
+            Item::FunctionCallOutput(output) => output,
+            other => panic!("the tail opens at the call whose output follows it: {other:?}"),
+        };
+        assert!(output.output.starts_with("output "));
+        let plan = plan(&history, history.len(), &budget, None).expect("a plan");
+        assert_eq!(plan.split, start);
+        assert!(
+            plan.split < history.len(),
+            "the newest tool work stays verbatim instead of compacting the whole turn"
+        );
+    }
+
+    #[test]
+    fn single_turn_tail_does_not_open_a_signed_batch() {
+        let signed_reasoning: Item = serde_json::from_value(json!({
+            "type": "reasoning",
+            "id": "rs",
+            "summary": [],
+            "native_step": {"reasoning_details": [{"type": "reasoning.encrypted", "data": "sig"}]}
+        }))
+        .unwrap();
+        let mut history = vec![Item::user_text("do it")];
+        for n in 0..20 {
+            history.push(Item::function_call_output(
+                format!("prev_{n}"),
+                "x".repeat(1_000),
+            ));
+        }
+        history.push(signed_reasoning);
+        history.push(Item::FunctionCall(FunctionCall {
+            kind: FunctionCallTag::FunctionCall,
+            call_id: "signed".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            native_step: None,
+            id: None,
+        }));
+        history.push(Item::function_call_output("signed", "y".repeat(40_000)));
+        let budget = Budget {
+            window: 200_000,
+            threshold: 0.8,
+            reserved_output_tokens: 0,
+            keep_tokens: 100,
+            keep_messages: 4,
+            max_trigger_tokens: None,
+        };
+        let start = tail_start(&history, &budget);
+        assert!(start < history.len(), "{start}");
+        assert!(
+            matches!(&history[start], Item::Reasoning(reasoning) if reasoning.native_step.is_some()),
+            "the tail starts at the signing step that covers its calls: {start}"
+        );
+    }
+
+    #[test]
+    fn clearing_keeps_the_capture_path_in_the_placeholder() {
+        let mut output = Item::tool_output("c1", "x".repeat(2_000), false);
+        if let Item::FunctionCallOutput(item) = &mut output {
+            item.capture = Some("/captures/abc.txt".into());
+            item.exit_code = Some(0);
+        }
+        let head = vec![Item::user_text("run it"), output];
+        let cleared = clear_tools(&head, 0);
+        let Item::FunctionCallOutput(kept) = &cleared[1] else {
+            panic!("output stays an output");
+        };
+        assert_eq!(kept.capture.as_deref(), Some("/captures/abc.txt"));
+        assert_eq!(kept.exit_code, Some(0));
+        assert!(
+            kept.output
+                .contains("cleared during compaction: 2000 chars")
+                && kept.output.contains("/captures/abc.txt"),
+            "{}",
+            kept.output
+        );
+    }
+
+    #[test]
+    fn the_summary_request_reads_tool_outputs_verbatim_while_they_fit() {
+        let needle = "distinctive tool evidence 7f3a";
+        let mut history = vec![Item::user_text("x".repeat(40_000))];
+        history.push(Item::FunctionCall(FunctionCall {
+            kind: FunctionCallTag::FunctionCall,
+            call_id: "read_needle".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"evidence.txt"}"#.into(),
+            native_step: None,
+            id: None,
+        }));
+        let mut output = Item::tool_output(
+            "read_needle",
+            format!("{needle} {}", "y".repeat(4_000)),
+            false,
+        );
+        if let Item::FunctionCallOutput(item) = &mut output {
+            item.capture = Some("/captures/evidence.txt".into());
+        }
+        history.push(output);
+        history.push(assistant("I read it."));
+        history.push(Item::user_text("compact now"));
+        let budget = Budget {
+            window: 20_000,
+            threshold: 0.8,
+            reserved_output_tokens: 0,
+            keep_tokens: 100,
+            keep_messages: 1,
+            max_trigger_tokens: None,
+        };
+        let plan = requested_plan(&history, history.len(), &budget).expect("a plan");
+        let Summary::Model { input, .. } = plan.summary else {
+            panic!("text-heavy history needs a model summary");
+        };
+        let json = serde_json::to_string(&input).unwrap();
+        assert!(
+            json.contains(needle),
+            "the summarizer sees what the tool returned instead of a placeholder"
+        );
+        assert!(
+            !json.contains("cleared during compaction"),
+            "nothing was cleared while the head fits the trigger: {json}"
+        );
+    }
+
+    #[test]
+    fn a_summary_request_over_its_budget_clears_the_oldest_outputs_first() {
+        let old_needle = "older output marker";
+        let new_needle = "newest output marker";
+        let mut history = vec![Item::user_text("x".repeat(32_000))];
+        for (call_id, needle) in [("old", old_needle), ("new", new_needle)] {
+            history.push(Item::FunctionCall(FunctionCall {
+                kind: FunctionCallTag::FunctionCall,
+                call_id: call_id.into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+                native_step: None,
+                id: None,
+            }));
+            history.push(Item::function_call_output(
+                call_id,
+                format!("{needle} {}", "y".repeat(4_000)),
+            ));
+            history.push(assistant("noted"));
+        }
+        history.push(Item::user_text("compact now"));
+        let budget = Budget {
+            window: 12_000,
+            threshold: 0.8,
+            reserved_output_tokens: 0,
+            keep_tokens: 100,
+            keep_messages: 1,
+            max_trigger_tokens: None,
+        };
+        let plan = requested_plan(&history, history.len(), &budget).expect("a plan");
+        let Summary::Model { input, .. } = plan.summary else {
+            panic!("expected a model summary");
+        };
+        let json = serde_json::to_string(&input).unwrap();
+        assert!(
+            json.contains(new_needle),
+            "the newest output stays verbatim while older ones are cleared: {json}"
+        );
+        assert!(
+            !json.contains(old_needle),
+            "the oldest output is cleared first: {json}"
+        );
+        assert!(json.contains("cleared during compaction"));
+        assert!(estimate_total(&input) <= budget.trigger());
     }
 
     #[test]
