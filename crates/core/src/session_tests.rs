@@ -14641,6 +14641,7 @@ async fn privacy_race_test_hooks_are_scoped_to_their_host_and_thread() -> Result
                 id: Some(tid_b.clone()),
                 view: Some(crate::records::ThreadView::Records),
                 before: None,
+                query: None,
             },
         )?;
         assert!(
@@ -14653,6 +14654,7 @@ async fn privacy_race_test_hooks_are_scoped_to_their_host_and_thread() -> Result
                 id: Some(other_tid_a.clone()),
                 view: Some(crate::records::ThreadView::State),
                 before: None,
+                query: None,
             },
         )?;
         assert!(

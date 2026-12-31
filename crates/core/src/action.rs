@@ -2305,6 +2305,18 @@ pub(crate) async fn stop(core: &Core, id: &str) -> Result<()> {
     end_turn(core, id).await
 }
 
+/// Pauses a thread that reached its token budget and ends its turn, without
+/// marking it as stopped by the user (raising the budget and Resume releases
+/// it).
+pub(crate) async fn stop_for_budget(core: &Core, id: &str) -> Result<()> {
+    {
+        let mut store = core.state.store.lock();
+        store.pause_queue(id)?;
+        core.state.agent.request_stop(id);
+    }
+    end_turn(core, id).await
+}
+
 /// Stop's store-locked first step: the queue pauses, so nothing new starts,
 /// and the thread is marked stopped by the user.
 fn admit_stop(core: &Core, store: &mut crate::store::Store, id: &str) -> Result<()> {

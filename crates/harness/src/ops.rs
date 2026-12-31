@@ -219,6 +219,8 @@ pub struct LocalExecutor {
     /// edit or write reads or writes a file while another one changes files.
     /// Shared with the earlier sessions of a thread by `sharing_edits`.
     edits: Arc<tokio::sync::Mutex<()>>,
+    /// Opt-in write/network confinement for shell tool commands.
+    shell_sandbox: Option<crate::sandbox::ShellSandbox>,
 }
 
 /// The executor's operations in flight, the signal that none is left, and
@@ -351,6 +353,7 @@ impl LocalExecutor {
             spawns: SpawnFence::default(),
             activity: Arc::default(),
             edits: Arc::default(),
+            shell_sandbox: None,
         }
     }
 
@@ -449,6 +452,13 @@ impl LocalExecutor {
     /// slice; `None` runs them in this process's own cgroup.
     pub fn isolated(mut self, isolation: Option<Arc<Isolation>>) -> Self {
         self.isolation = isolation;
+        self
+    }
+
+    /// Confines shell commands with `sandbox` (filesystem writes and,
+    /// optionally, network), or leaves them unconfined with `None`.
+    pub fn with_shell_sandbox(mut self, sandbox: Option<crate::sandbox::ShellSandbox>) -> Self {
+        self.shell_sandbox = sandbox;
         self
     }
 
@@ -1105,6 +1115,20 @@ async fn run<'a>(
             }
             Ok(Outcome {
                 output: crate::search::search(cwd, args).await?,
+                ..Outcome::default()
+            })
+        }
+        Operation::Glob(args) => {
+            let root = confined.as_ref().map(|c| c.root.clone());
+            Ok(Outcome {
+                output: crate::listing::glob(cwd, args, root).await?,
+                ..Outcome::default()
+            })
+        }
+        Operation::ListDir(args) => {
+            let root = confined.as_ref().map(|c| c.root.clone());
+            Ok(Outcome {
+                output: crate::listing::list_dir(cwd, args, root).await?,
                 ..Outcome::default()
             })
         }
@@ -2187,10 +2211,38 @@ async fn shell(
         (std::ffi::OsString::from("bash"), &["-lc"]);
     #[cfg(windows)]
     let (shell_program, shell_flags) = windows_shell();
-    let program = parent.map_or(shell_program.as_os_str(), Path::as_os_str);
+    let isolated = executor.isolation.is_some();
+    let prepared = crate::sandbox::prepare(
+        cwd,
+        tmpdir.as_deref(),
+        &executor.captures,
+        executor.shell_sandbox,
+        isolated,
+    )?;
+    let mut launcher_program: std::ffi::OsString =
+        parent.map_or_else(|| shell_program.clone(), |p| p.as_os_str().to_os_string());
+    let mut extra_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+    let mut wrap_prefix: Vec<std::ffi::OsString> = Vec::new();
+    let mut wrapped_program = false;
+    match &prepared {
+        crate::sandbox::Prepared::None => {}
+        #[cfg(target_os = "linux")]
+        crate::sandbox::Prepared::Landlock(_) => {}
+        crate::sandbox::Prepared::Wrap { program, args, env } => {
+            extra_env = env.clone();
+            if parent.is_some() {
+                wrap_prefix.push(program.as_os_str().to_os_string());
+                wrap_prefix.extend(args.iter().cloned());
+            } else {
+                launcher_program = program.as_os_str().to_os_string();
+                wrap_prefix = args.clone();
+                wrapped_program = true;
+            }
+        }
+    }
     let (mut launcher, scope) = match &executor.isolation {
         Some(isolation) => {
-            let (launcher, unit) = isolation.command(program).await?;
+            let (launcher, unit) = isolation.command(&launcher_program).await?;
             // Cleans up after the scope should this future be dropped, as a
             // canceled call's is, before `oom_killed` below does.
             let guard = crate::isolation::ScopeGuard::new(isolation.clone(), unit.clone());
@@ -2200,20 +2252,37 @@ async fn shell(
             clippy::disallowed_methods,
             reason = "tool machinery: the agent's tool command, under its tool parent and scope, in a group `GroupChild::adopt` owns and ends"
         )]
-        None => (crate::environment::command(program).await?, None),
+        None => (crate::environment::command(&launcher_program).await?, None),
     };
     if let Some((_, thread)) = executor.env.iter().find(|(key, _)| key == THREAD_ENV) {
         mark_tool(launcher.as_std_mut(), thread, &executor.captures)?;
     }
-    if parent.is_some() {
-        let mut argv: Vec<&std::ffi::OsStr> = Vec::with_capacity(shell_flags.len() + 2);
-        argv.push(shell_program.as_os_str());
-        for flag in shell_flags {
-            argv.push(std::ffi::OsStr::new(flag));
+    #[cfg(target_os = "linux")]
+    if let crate::sandbox::Prepared::Landlock(ruleset) = &prepared {
+        let ruleset = ruleset.clone();
+        // SAFETY: the closure runs between fork and exec and calls only
+        // `prctl(PR_SET_NO_NEW_PRIVS)` and `landlock_restrict_self`, which are
+        // async-signal-safe; the Arc keeps the ruleset fd open across the fork.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(launcher.as_std_mut(), move || {
+                crate::sandbox::apply_pre_exec(&ruleset)
+            });
         }
-        argv.push(command.as_ref());
+    }
+    if parent.is_some() {
+        let mut argv: Vec<std::ffi::OsString> = wrap_prefix;
+        argv.push(shell_program.clone());
+        for flag in shell_flags {
+            argv.push(std::ffi::OsString::from(flag));
+        }
+        argv.push(std::ffi::OsString::from(&command));
+        let argv: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsString::as_os_str).collect();
         crate::tool_parent::wrap(&mut launcher, &argv);
     } else {
+        launcher.args(wrap_prefix.iter().map(std::ffi::OsString::as_os_str));
+        if wrapped_program {
+            launcher.arg(&shell_program);
+        }
         launcher.args(shell_flags).arg(&command);
     }
     #[cfg(unix)]
@@ -2228,6 +2297,11 @@ async fn shell(
         .env_remove("RIVER_PILOT_INSTANCE_NAME")
         .env_remove("RIVER_PILOT_INSTANCE_HOME")
         .envs(executor.env.iter().map(|(key, value)| (key, value)))
+        .envs(
+            extra_env
+                .iter()
+                .map(|(key, value)| (key.as_os_str(), value.as_os_str())),
+        )
         .envs(tmpdir.iter().map(|dir| ("TMPDIR", dir)))
         .stdin(Stdio::null())
         .stdout(stdout_to)
@@ -2244,6 +2318,9 @@ async fn shell(
         }
         None => {}
     }
+    let memory_limit = scope
+        .as_ref()
+        .and_then(|(isolation, _, _)| isolation.memory_limit());
     let (mut child, signal) = executor
         .spawns
         .spawn(|| {
@@ -2256,9 +2333,10 @@ async fn shell(
             // Its group owned by `river_pilot_process`, which ends it, the shell
             // and all it started, before it reaps the shell: dropped, as a
             // cancelled call's is, too.
-            let child = river_pilot_process::GroupChild::adopt(
+            let child = river_pilot_process::GroupChild::adopt_with_memory_limit(
                 launcher.into_std(),
                 river_pilot_process::Leftovers::Kill,
+                memory_limit,
             )?;
             if parent.is_some()
                 && let Some(pid) = child.id()

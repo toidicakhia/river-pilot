@@ -86,6 +86,13 @@ pub(crate) struct TurnShape {
     /// Fingerprint of `mcp.toml`; editing it starts a new session at the
     /// thread's next turn so the new servers' tools are listed.
     mcp: u64,
+    /// Generation of live MCP tool-list changes (`notifications/tools/list_changed`
+    /// or a reconnect that republished tools); a change starts a new session at
+    /// the thread's next turn so the model sees the new list.
+    mcp_generation: u64,
+    /// Shell sandbox settings from `sandbox.toml`; changing them starts a new
+    /// session so its executor picks up the new confinement.
+    sandbox: crate::config::SandboxSettings,
     /// Whether this session is isolated for an external-team turn (no global
     /// `AGENTS.md`, no user skills, no owner workspace/instructions/scratchpad,
     /// no personal memory, no provider-hosted `web_search`). Flipping between
@@ -127,6 +134,8 @@ impl TurnShape {
             persistent_compaction_keep_messages: config.harness.persistent_compaction_keep_messages,
             reserved_output_tokens: config.harness.reserved_output_tokens,
             mcp: config.mcp.revision(),
+            mcp_generation: 0,
+            sandbox: config.sandbox,
             external_team: false,
             hosted_session: None,
         }
@@ -154,6 +163,13 @@ impl TurnShape {
     pub(crate) fn with_external_team(self, external_team: bool) -> Self {
         Self {
             external_team,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_mcp_generation(self, mcp_generation: u64) -> Self {
+        Self {
+            mcp_generation,
             ..self
         }
     }
@@ -870,7 +886,9 @@ impl Agent {
                 store.memory_choice(&thread.id)?,
             )
         };
-        let shape = TurnShape::of(thread, &config).with_catalog(&config, &core.state.catalog);
+        let shape = TurnShape::of(thread, &config)
+            .with_catalog(&config, &core.state.catalog)
+            .with_mcp_generation(core.state.mcp.generation());
         let account_search = crate::account_search::offered(core, &shape.model);
         let mut shape = shape
             .with_search(search_offer(
@@ -1945,6 +1963,11 @@ impl Agent {
                 Some(dir)
             }
         })
+        .with_shell_sandbox(config.sandbox.confine_shell.then_some(
+            river_pilot_harness::sandbox::ShellSandbox {
+                deny_network: config.sandbox.deny_network,
+            },
+        ))
         .isolated(river_pilot_harness::isolation::shared());
         if external_team {
             local_executor = local_executor
@@ -7134,13 +7157,41 @@ fn record_locked(
         }
         Err(error) => return Err(error),
     };
-    if matches!(event, RuntimeEvent::Edit { .. }) {
+    if let RuntimeEvent::Call { usage, .. } = &event {
+        match store.add_token_usage(thread_id, usage.total_tokens) {
+            Ok((thread_total, warp)) => {
+                let core = core.clone();
+                let thread_id = thread_id.to_owned();
+                core.runtime().spawn(async move {
+                    crate::budget::enforce(&core, &thread_id, thread_total, warp).await;
+                });
+            }
+            Err(err) => {
+                crate::errors::internal(
+                    core,
+                    Some(thread_id),
+                    "Recording token usage failed",
+                    &err,
+                );
+            }
+        }
+    }
+    if let RuntimeEvent::Edit { path, .. } = &event {
         match store.edit_activity(Some(thread_id)) {
             Ok(mut activity) => {
                 value["activity"] = json!(activity.remove(thread_id).unwrap_or_default())
             }
             Err(err) => {
                 crate::errors::internal(core, None, "Reading thread edit totals failed", &err);
+            }
+        }
+        match store.record_file_touch(thread_id, path) {
+            Ok(collisions) if !collisions.is_empty() => {
+                crate::collisions::notify(core, thread_id, collisions);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                crate::errors::internal(core, None, "Recording a file touch failed", &err);
             }
         }
     }

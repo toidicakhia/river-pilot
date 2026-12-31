@@ -325,6 +325,7 @@ async fn warp_standing_orders_inherit_live_and_enforce_authority() -> Result<()>
                 id: Some(captain.clone()),
                 view: None,
                 before: None,
+                query: None,
             },
         )?;
         assert_eq!(as_cos["thread"]["standingOrders"], "Captain-local note");
@@ -337,6 +338,7 @@ async fn warp_standing_orders_inherit_live_and_enforce_authority() -> Result<()>
                 id: Some(captain.clone()),
                 view: None,
                 before: None,
+                query: None,
             },
         )?;
         assert!(as_outsider["thread"].get("standingOrders").is_none());

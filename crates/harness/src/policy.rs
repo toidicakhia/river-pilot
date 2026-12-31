@@ -1656,7 +1656,10 @@ pub(crate) fn needs_protected_dirs_for_policy(
         Operation::WriteFile { .. } => true,
         Operation::EditFile { edits } => !edits.is_empty(),
         Operation::ReadFile { .. } => ask_reads && !capture_read,
-        Operation::ViewImage { .. } | Operation::Search(_) => ask_reads,
+        Operation::ViewImage { .. }
+        | Operation::Search(_)
+        | Operation::Glob(_)
+        | Operation::ListDir(_) => ask_reads,
         Operation::Host { name, arguments } => match name.as_str() {
             "switch_workspace" => true,
             "warp" => {
@@ -2238,6 +2241,36 @@ pub fn effective_class_with(
                 args.paths
                     .iter()
                     .any(|path| is_sensitive_search_path(cwd, thread_tmpdir, path, protected))
+            };
+            if sensitive {
+                Class::SensitiveRead
+            } else {
+                base_class
+            }
+        }
+        Operation::Glob(args) => {
+            let sensitive = match args.path.as_deref() {
+                Some(path) if !path.trim().is_empty() => {
+                    is_sensitive_search_path(cwd, thread_tmpdir, path, protected)
+                }
+                _ => resolve_path(cwd).map_or(true, |resolved| {
+                    protected.overlaps_sensitive_path(&resolved)
+                }),
+            };
+            if sensitive {
+                Class::SensitiveRead
+            } else {
+                base_class
+            }
+        }
+        Operation::ListDir(args) => {
+            let sensitive = match args.path.as_deref() {
+                Some(path) if !path.trim().is_empty() => {
+                    is_sensitive_search_path(cwd, thread_tmpdir, path, protected)
+                }
+                _ => resolve_path(cwd).map_or(true, |resolved| {
+                    protected.overlaps_sensitive_path(&resolved)
+                }),
             };
             if sensitive {
                 Class::SensitiveRead

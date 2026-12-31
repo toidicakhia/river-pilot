@@ -66,9 +66,12 @@ both run without asking.
 - A server that cannot be started or fails its handshake is left out and
   logged to the daemon log; the remaining servers still publish their tools.
   The next session tries again.
-- A server's tool list is read once per session. To pick up tools a server
-  added later, change `mcp.toml` (for example toggle a server's `enabled`
-  flag off and on) or restart the daemon.
+- A server may send `notifications/tools/list_changed` at any time. River
+  Pilot reconnects that server, republishes its tools, and starts a fresh
+  session at each thread's next turn so the model sees the new list.
+- If a tool call's connection was lost (a restarted stdio server or an
+  expired HTTP session), River Pilot reconnects that server once and retries
+  the call before returning an error.
 - Stdio processes are stopped when the session list is replaced or River
   Pilot exits. Servers are spawned directly, not through a shell.
 - Only tools are used: server-provided resources, prompts, sampling and

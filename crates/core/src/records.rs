@@ -462,6 +462,10 @@ pub struct ReadThread {
     pub view: Option<ThreadView>,
     /// Transcript cursor returned by the previous page. Omit for the latest 100 items.
     pub before: Option<i64>,
+    /// With `view=transcript`: keep only items whose text, tool arguments or tool
+    /// output contains every whitespace-separated word, case-insensitively.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
@@ -553,6 +557,9 @@ impl Store {
         if input.before.is_some() && !matches!(view, ThreadView::Transcript) {
             bail!("before is only supported with view=transcript");
         }
+        if input.query.is_some() && !matches!(view, ThreadView::Transcript) {
+            bail!("query is only supported with view=transcript");
+        }
         let target_thread = self.thread(id)?;
         if !caller.is_empty() {
             crate::modules::allow_thread_read(self, caller, id)?;
@@ -630,7 +637,10 @@ impl Store {
                 details
             }
             ThreadView::Transcript => {
-                let mut page = self.transcript_page(id, input.before)?;
+                let mut page = match input.query.as_deref() {
+                    Some(query) => self.transcript_search(id, input.before, query)?,
+                    None => self.transcript_page(id, input.before)?,
+                };
                 if caller.is_empty() {
                     page["threadFlags"] = json!(target_thread.flags);
                 }

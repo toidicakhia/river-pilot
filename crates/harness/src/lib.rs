@@ -30,6 +30,7 @@ pub mod isolation;
 #[path = "isolation_windows.rs"]
 pub mod isolation;
 pub mod item;
+pub mod listing;
 pub mod messages;
 pub mod ops;
 #[cfg(test)]
@@ -41,6 +42,7 @@ pub mod policy;
 mod repetition;
 pub mod request_body;
 pub mod responses;
+pub mod sandbox;
 pub mod search;
 pub mod skills;
 #[cfg(unix)]

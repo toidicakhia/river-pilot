@@ -22,6 +22,8 @@ after a rollback.
 | `config.toml` | Providers, the default model and effort, the default working folder, `[harness]` and other core settings ([Connect a model](providers.md)) |
 | `api-keys/provider-headers.toml` | Fixed custom request headers for custom providers ([Custom request headers](providers.md#custom-request-headers)) |
 | `compaction.toml` | Cap on the automatic compaction trigger for persistent threads ([Context and compaction](using-river-pilot.md#context-and-compaction)) |
+| `budgets.toml` | Per-thread and per-warp token caps, warning threshold, and pause behavior ([Token budgets](agents.md#token-budgets)) |
+| `sandbox.toml` | Opt-in filesystem-write and network confinement for shell tool commands ([Shell sandbox](#shell-sandbox)) |
 | `mcp.toml` | Model Context Protocol servers whose tools agents may call ([MCP servers](mcp.md)) |
 | `hosts.toml` | The hosts this one links to, and the default host ([Hosts](hosts.md)) |
 | `iroh-hosts.toml` | Opt-in host-to-host SSH routes over Iroh and inbound allowed computers ([Reaching hosts over Iroh](hosts.md#reaching-hosts-over-iroh)) |
@@ -62,6 +64,23 @@ Esc closes Settings.
 
 **Done** stores what is still unsaved and closes Settings. If a change cannot
 be stored, Settings stays open and says so.
+
+## Shell sandbox
+
+`confineShell = true` in `sandbox.toml` runs each shell tool command with
+filesystem writes limited to the thread's workspace, its private `TMPDIR` and
+its captures directory (plus the standard `/dev` sinks). On Linux this uses a
+Landlock ruleset applied per command (through `bwrap` when installed, or a
+helper mode of the daemon inside systemd scopes); on macOS it uses
+`/usr/bin/sandbox-exec`. `denyNetwork = true` also blocks network access
+(Linux Landlock ABI 4+, bubblewrap, or macOS Seatbelt). Both settings are off
+by default. The shell sandbox is not implemented on Windows yet: enabling it
+there makes shell calls fail with a clear error.
+
+```toml
+confineShell = true
+denyNetwork = false
+```
 
 ## Preventing sleep
 

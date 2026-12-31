@@ -614,6 +614,7 @@ impl<'a> ExternalTeamAuthContext<'a> {
                         id: Some(q.thread_id.to_owned()),
                         view: Some(q.view),
                         before: q.before,
+                        query: None,
                     },
                 )?;
                 Ok(Ok(project_external_read_thread(q.view, &raw)))

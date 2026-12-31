@@ -858,6 +858,7 @@ async fn execute_inner(
                             "id": target,
                             "view": request.view,
                             "before": request.before,
+                            "query": request.query.clone(),
                             "agentRead": true,
                             "restrictedRead": restricted_caller,
                         })),
@@ -1325,6 +1326,7 @@ async fn execute_inner(
                     );
                 }
                 if online
+                    && request.query.is_none()
                     && matches!(request.view, Some(crate::records::ThreadView::Transcript))
                     && let Some(page) =
                         crate::peers::owner_page(core, &target, request.before).await?

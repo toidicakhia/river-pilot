@@ -13918,3 +13918,88 @@ async fn self_cancel_tool_cancels_running_call_with_enriched_placeholder() {
     );
     handle.kill();
 }
+
+/// Behavioural eval: a sample workspace, a scripted multi-turn provider, a
+/// forced compaction, and checks on what the next request still carries and
+/// what compaction saved. It guards the harness's context-retention behaviour
+/// without a live provider.
+#[tokio::test]
+async fn eval_multi_turn_workspace_compaction_retains_task_and_reports_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let fact = "ROTATION_INTERVAL_SECONDS = 47";
+    fs_err::write(
+        dir.path().join("config.rs"),
+        format!(
+            "// generated fixture\nconst {fact};\n{}\n",
+            format!("// {}\n", "padding ".repeat(25)).repeat(2_000)
+        ),
+    )
+    .unwrap();
+    let client = Scripted::new(vec![
+        vec![call(
+            "read_cfg",
+            "read_file",
+            json!({"path": "config.rs", "limit": 50}),
+        )],
+        vec![assistant("The rotation interval is 47 seconds.")],
+        vec![assistant("Compacted context still has the task.")],
+    ]);
+    *client.usage.lock() = Usage {
+        input_tokens: 9_000,
+        cached_input_tokens: 8_192,
+        output_tokens: 100,
+        total_tokens: 9_100,
+        ..Usage::default()
+    };
+    let mut cfg = settings(dir.path());
+    cfg.window = 10_000;
+    cfg.compaction_threshold = 0.8;
+    cfg.reserved_output_tokens = 0;
+    cfg.compaction_keep_tokens = 200;
+    cfg.compaction_keep_messages = 1;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    say(&handle, "Read config.rs and tell me the rotation interval.").await;
+    let first = drain_until(&mut events, idle).await;
+    assert!(matches!(first.last(), Some(Event::Status(Status::Idle))));
+    say(&handle, "Keep going after compaction.").await;
+    let second = drain_until(&mut events, idle).await;
+    assert!(matches!(second.last(), Some(Event::Status(Status::Idle))));
+    let compacted = second
+        .iter()
+        .filter(|event| matches!(event, Event::Compacted(_)))
+        .count();
+    assert_eq!(compacted, 1, "compaction must have run");
+    assert!(*client.compactions.lock() <= 1, "at most one summary call");
+    let requests = client.requests.lock();
+    assert!(requests.len() >= 3, "requests: {}", requests.len());
+    let before = &requests[1];
+    let after = requests.last().unwrap();
+    let before_tokens = river_pilot_harness::compaction::estimate_total(&before.input);
+    let after_tokens = river_pilot_harness::compaction::estimate_total(&after.input);
+    assert!(
+        after_tokens < before_tokens,
+        "compaction must reduce the request: before {before_tokens}, after {after_tokens}"
+    );
+    let wire = after.body().to_string();
+    assert!(
+        wire.contains("cleared during compaction") || wire.contains("Context summary"),
+        "the compacted request carries the cleared-output marker or a summary: {wire}"
+    );
+    assert!(
+        wire.contains("Keep going after compaction"),
+        "the newest user request survives compaction"
+    );
+    // Provider-reported cache hits flow through the harness to observers.
+    assert!(first.iter().chain(second.iter()).any(|event| matches!(
+        event,
+        Event::Usage(usage) if usage.cached_input_tokens == 8_192 && usage.total_tokens == 9_100
+    )));
+    // The original tool output stays out of the compacted model context; the
+    // full transcript remains in the store for read_thread(view=transcript).
+    assert!(
+        !wire.contains(fact),
+        "the large tool output should have been compacted out of the live context"
+    );
+    handle.kill();
+}

@@ -903,6 +903,7 @@ async fn hosted_deliver_result_mention_neutralization_64k_cap_and_metrics() -> R
             id: Some(caller_tid.clone()),
             view: Some(crate::records::ThreadView::Transcript),
             before: None,
+            query: None,
         },
     )?;
     let items = transcript["items"].as_array().expect("transcript items");

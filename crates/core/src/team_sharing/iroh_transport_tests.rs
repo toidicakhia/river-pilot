@@ -6321,6 +6321,7 @@ async fn hosted_attestation_p2p_roundtrip_pool_rotation_warp_discovery_and_uv10_
         id: Some(wt_a.clone()),
         view: Some(ThreadView::Records),
         before: None,
+        query: None,
     };
     let ext_read = try_read_ext_thread(&core_b, &caller_b, &wt_a, &read_req)
         .await?
@@ -7235,6 +7236,7 @@ async fn hosted_multi_host_warp_aggregation_stale_failover_internal_route_preser
             id: Some(t_child.clone()),
             view: Some(ThreadView::Records),
             before: None,
+            query: None,
         },
     )
     .await?

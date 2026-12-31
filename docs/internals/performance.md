@@ -27,3 +27,10 @@ lines every 10 s to the WebView console: frame p50/p95/max, frames over
 
 `tests/new-thread-latency.e2e.mjs` guards ⌘N: 200 threads, a 3 s
 `git status`, median time to a focused composer under 250 ms.
+
+Harness behaviour eval: `cargo test -p river-pilot-harness --test coordinator
+eval_multi_turn_workspace_compaction_retains_task_and_reports_usage` drives a
+scripted multi-turn workspace run through an automatic compaction and checks
+that the request shrinks, the newest user request survives, provider cache
+hits flow through `Event::Usage`, and the bulky tool output leaves live context
+while the full transcript keeps it for `read_thread`.

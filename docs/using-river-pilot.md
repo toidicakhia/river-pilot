@@ -701,6 +701,14 @@ messages stay intact. Very short histories may have nothing eligible to compact.
   context, plus a path to the full capture on the workspace machine. `read_file`
   returns a `byte_offset` cursor for paging long lines. Capture references survive
   a restart; read-only threads can read their captures, not unrelated files.
+- **Transcript search:** `read_thread` with `view=transcript` accepts a `query`
+  (words that must all appear, case-insensitively, in an item's text, tool
+  arguments, or tool output). It returns matching items oldest to newest, with
+  its `before` cursor paging into older matches, so a fact compacted out of
+  the live context can be found without paging through every turn.
+- **Workspace listing:** `glob` and `list_dir` are read-only built-ins for
+  finding files and listing a directory without a shell, respecting ignore
+  files and skipping River Pilot's own sign-in and key files.
 - **Compaction:** before each request, River Pilot counts the last measured usage plus
   estimated new content, or the full local estimate if larger. Input images count
   as 4,096 estimated tokens each, not as base64 text. A session loads the thread

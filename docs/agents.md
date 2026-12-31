@@ -345,6 +345,32 @@ a question it waits on is open, its requests stay open when a turn ends, so a
 sender reads the question, not a result (`request_status`, `river-pilot thread
 wait`), until the question is answered or dismissed.
 
+## Token budgets
+
+`budgets.toml` beside `config.toml` sets token caps for a thread and for every
+thread in a warp together. Counts are model tokens (input plus output) reported
+by the provider for the thread's lifetime; `0` disables a cap.
+
+```toml
+maxThreadTokens = 2_000_000
+maxWarpTokens = 10_000_000
+warnPercent = 80
+```
+
+After the model call that crosses `warnPercent` of a cap, the thread receives a
+peer note (`script:budget`) once; it is not woken for it. After the call that
+reaches a cap, River Pilot pauses the thread and its queue and posts a
+Needs-you card naming the limit to raise and Resume to use. Raising the limit
+in `budgets.toml` applies on the next reload.
+
+## File collisions
+
+When two threads in the same warp edit the same file — compared by repository
+common Git directory and workspace-relative path, so sibling worktrees match —
+each receives one peer warning naming the other thread and path. Threads that
+share a parent without a warp compare the same way. It is a coordination note,
+not an error, and a pair is warned once per path.
+
 ## Reviewer threads
 
 A `role: "reviewer"` thread is a one-shot: its report is the deliverable. Spawn

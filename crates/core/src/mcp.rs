@@ -14,11 +14,11 @@
 //! `mcp.toml` starts a fresh session at each thread's next turn.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     process::Stdio,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -51,16 +51,30 @@ const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// Longest published name, matching the common provider limit.
 const MAX_TOOL_NAME: usize = 64;
 
+type ToolsChanged = Arc<dyn Fn() + Send + Sync>;
+
 /// The connected MCP servers and their published tools, kept per host.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Mcp {
+    inner: Arc<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
     snapshot: RwLock<Arc<Snapshot>>,
     syncing: AsyncMutex<()>,
+    /// Bumped when a live server changes the tools it publishes (a
+    /// `notifications/tools/list_changed` notification or a reconnect), so a
+    /// thread's next turn starts a session that lists them.
+    generation: AtomicU64,
 }
 
 #[derive(Default)]
 struct Snapshot {
     config: Settings,
+    /// Connected servers by name, in a stable order so collision-suffixed
+    /// published names stay stable across refreshes.
+    servers: BTreeMap<String, Connected>,
     /// Targets by published tool name.
     tools: HashMap<String, Published>,
     specs: Vec<river_pilot_harness::Spec>,
@@ -69,8 +83,25 @@ struct Snapshot {
     failed: bool,
 }
 
+struct Connected {
+    server: McpServer,
+    client: Arc<Client>,
+    listed: Vec<Value>,
+}
+
+impl Clone for Connected {
+    fn clone(&self) -> Self {
+        Self {
+            server: self.server.clone(),
+            client: self.client.clone(),
+            listed: self.listed.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Published {
+    server: String,
     client: Arc<Client>,
     /// The tool name the server knows it by.
     tool: String,
@@ -84,29 +115,163 @@ impl Mcp {
         if self.current(settings) {
             return;
         }
-        let _guard = self.syncing.lock().await;
+        let _guard = self.inner.syncing.lock().await;
         if self.current(settings) {
             return;
         }
-        let snapshot = connect(settings).await;
-        *self.snapshot.write() = Arc::new(snapshot);
+        let previous = self.inner.snapshot.read().clone();
+        let snapshot = connect(settings, &self.inner).await;
+        if previous.failed && !snapshot.failed {
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        *self.inner.snapshot.write() = Arc::new(snapshot);
     }
 
     fn current(&self, settings: &Settings) -> bool {
-        let snapshot = self.snapshot.read();
+        let snapshot = self.inner.snapshot.read();
         snapshot.config == *settings && !snapshot.failed
     }
 
     /// Tool specs to offer the model, as published by the last sync.
     pub fn specs(&self) -> Vec<river_pilot_harness::Spec> {
-        self.snapshot.read().specs.clone()
+        self.inner.snapshot.read().specs.clone()
+    }
+
+    /// Whether live tool-list changes since this daemon started should start
+    /// a new session at the next turn.
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::SeqCst)
     }
 
     /// The target for a published tool name, if it came from a connected
     /// server.
     fn target(&self, name: &str) -> Option<Published> {
-        self.snapshot.read().tools.get(name).cloned()
+        self.inner.snapshot.read().tools.get(name).cloned()
     }
+
+    /// Reconnects one server after its connection failed or it announced a
+    /// tool-list change, replacing its published tools and bumping the
+    /// generation when its list differs. Returns whether the server is
+    /// connected again.
+    async fn refresh_server(&self, name: &str) -> bool {
+        let _guard = self.inner.syncing.lock().await;
+        let snapshot = self.inner.snapshot.read().clone();
+        let Some(connected) = snapshot.servers.get(name) else {
+            return false;
+        };
+        let server = connected.server.clone();
+        let callback = changed_callback(&self.inner, name.to_owned());
+        let result =
+            tokio::time::timeout(CONNECT_TIMEOUT, connect_one(&server, Some(callback))).await;
+        let (client, listed) = match result {
+            Ok(Ok(connected)) => connected,
+            Ok(Err(error)) => {
+                warn!(server = name, error = %format!("{error:#}"), "reconnecting MCP server failed");
+                return false;
+            }
+            Err(_) => {
+                warn!(server = name, "reconnecting MCP server timed out");
+                return false;
+            }
+        };
+        let current = self.inner.snapshot.read().clone();
+        let old_specs = specs_signature(&current.specs);
+        let mut next = Snapshot {
+            config: current.config.clone(),
+            servers: current.servers.clone(),
+            tools: HashMap::new(),
+            specs: Vec::new(),
+            failed: current.failed,
+        };
+        next.servers.insert(
+            name.to_owned(),
+            Connected {
+                server,
+                client: Arc::new(client),
+                listed,
+            },
+        );
+        publish(&mut next);
+        let changed = specs_signature(&next.specs) != old_specs;
+        *self.inner.snapshot.write() = Arc::new(next);
+        if changed {
+            self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        true
+    }
+}
+
+fn specs_signature(specs: &[river_pilot_harness::Spec]) -> Vec<(String, String, Value)> {
+    specs
+        .iter()
+        .map(|spec| {
+            (
+                spec.name.clone(),
+                spec.description.clone(),
+                spec.parameters.clone(),
+            )
+        })
+        .collect()
+}
+
+fn changed_callback(inner: &Arc<Inner>, server: String) -> ToolsChanged {
+    let weak: Weak<Inner> = Arc::downgrade(inner);
+    Arc::new(move || {
+        let weak = weak.clone();
+        let server = server.clone();
+        tokio::spawn(async move {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            Mcp { inner }.refresh_server(&server).await;
+        });
+    })
+}
+
+/// Rebuilds a snapshot's tools and specs from its connected servers.
+fn publish(snapshot: &mut Snapshot) {
+    let mut used_names = HashSet::new();
+    let mut specs = Vec::new();
+    let mut tools = HashMap::new();
+    for (name, connected) in &snapshot.servers {
+        for tool in &connected.listed {
+            let Some(tool_name) = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+            else {
+                warn!(server = %name, "MCP tool without a name skipped");
+                continue;
+            };
+            let published = published_name(name, &tool_name, &used_names);
+            used_names.insert(published.clone());
+            let description = tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let description = format!("[MCP server {name}] {description}")
+                .trim()
+                .to_owned();
+            specs.push(river_pilot_harness::Spec {
+                name: published.clone(),
+                description,
+                parameters: input_schema(tool),
+                class: river_pilot_harness::Class::External,
+            });
+            tools.insert(
+                published,
+                Published {
+                    server: name.clone(),
+                    client: connected.client.clone(),
+                    tool: tool_name,
+                },
+            );
+        }
+    }
+    snapshot.specs = specs;
+    snapshot.tools = tools;
 }
 
 /// Prepares MCP tools before a session reads the host's tool specs.
@@ -132,7 +297,44 @@ pub async fn call(core: &Core, name: &str, arguments: Value) -> Option<Result<Va
             "MCP tool {name} is not available; check mcp.toml and send a new message after the server connects"
         )));
     };
-    Some(call_tool(&target, name, arguments).await)
+    let result = call_tool(&target, name, arguments.clone()).await;
+    if result.is_ok() || !transport_failure(&result) {
+        return Some(result);
+    }
+    // The server's connection went away mid-call: reconnect it and retry the
+    // call once, so a restarted local server or an expired HTTP session does
+    // not fail the thread's tool call.
+    if core.state.mcp.refresh_server(&target.server).await
+        && let Some(retarget) = core.state.mcp.target(name)
+    {
+        return Some(call_tool(&retarget, name, arguments).await);
+    }
+    Some(result)
+}
+
+fn transport_failure(result: &Result<Value>) -> bool {
+    let Err(error) = result else {
+        return false;
+    };
+    let text = format!("{error:#}").to_ascii_lowercase();
+    if !text.starts_with("mcp tool ") {
+        return false;
+    }
+    [
+        "closed its connection",
+        "did not answer",
+        "sending to mcp server",
+        "reading mcp reply",
+        "decoding mcp reply",
+        "reading mcp event stream",
+        "closed its stream",
+        "connection refused",
+        "connection reset",
+        "broken pipe",
+        "failed:",
+    ]
+    .iter()
+    .any(|needle| text.contains(*needle))
 }
 
 async fn call_tool(target: &Published, name: &str, arguments: Value) -> Result<Value> {
@@ -219,12 +421,11 @@ fn render_content(result: &Value) -> String {
 /// Connects every enabled server and lists its tools, all at once so one
 /// hanging server does not add its timeout to every other one. A server that
 /// fails is left out and logged; the rest still publish their tools.
-async fn connect(settings: &Settings) -> Snapshot {
+async fn connect(settings: &Settings, inner: &Arc<Inner>) -> Snapshot {
     let mut snapshot = Snapshot {
         config: settings.clone(),
         ..Snapshot::default()
     };
-    let mut used_names = HashSet::new();
     let mut seen_servers = HashSet::new();
     let mut servers: Vec<McpServer> = Vec::new();
     for server in &settings.servers {
@@ -244,20 +445,25 @@ async fn connect(settings: &Settings) -> Snapshot {
         }
         servers.push(server.clone());
     }
-    let outcomes = futures_util::future::join_all(servers.into_iter().map(|server| async move {
-        let name = server.name.trim().to_owned();
-        match tokio::time::timeout(CONNECT_TIMEOUT, connect_one(&server)).await {
-            Ok(Ok((client, listed))) => Ok((name, client, listed)),
-            Ok(Err(error)) => Err((name, format!("{error:#}"))),
-            Err(_) => Err((
-                name,
-                format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
-            )),
+    let outcomes = futures_util::future::join_all(servers.into_iter().map(|server| {
+        let inner = inner.clone();
+        async move {
+            let name = server.name.trim().to_owned();
+            let callback = changed_callback(&inner, name.clone());
+            match tokio::time::timeout(CONNECT_TIMEOUT, connect_one(&server, Some(callback))).await
+            {
+                Ok(Ok((client, listed))) => Ok((name, server, client, listed)),
+                Ok(Err(error)) => Err((name, format!("{error:#}"))),
+                Err(_) => Err((
+                    name,
+                    format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+                )),
+            }
         }
     }))
     .await;
     for outcome in outcomes {
-        let (name, client, listed) = match outcome {
+        let (name, server, client, listed) = match outcome {
             Ok(connected) => connected,
             Err((name, error)) => {
                 warn!(server = %name, %error, "could not connect MCP server");
@@ -265,43 +471,16 @@ async fn connect(settings: &Settings) -> Snapshot {
                 continue;
             }
         };
-        let client = Arc::new(client);
-        for tool in listed {
-            let Some(tool_name) = tool
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-            else {
-                warn!(server = %name, "MCP tool without a name skipped");
-                continue;
-            };
-            let published = published_name(&name, &tool_name, &used_names);
-            used_names.insert(published.clone());
-            let description = tool
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let description = format!("[MCP server {name}] {description}")
-                .trim()
-                .to_owned();
-            let spec = river_pilot_harness::Spec {
-                name: published.clone(),
-                description,
-                parameters: input_schema(&tool),
-                class: river_pilot_harness::Class::External,
-            };
-            snapshot.specs.push(spec);
-            snapshot.tools.insert(
-                published,
-                Published {
-                    client: client.clone(),
-                    tool: tool_name,
-                },
-            );
-        }
+        snapshot.servers.insert(
+            name,
+            Connected {
+                server,
+                client: Arc::new(client),
+                listed,
+            },
+        );
     }
+    publish(&mut snapshot);
     snapshot
 }
 
@@ -401,19 +580,24 @@ impl Client {
 
 /// Connects one server over its transport, runs the MCP handshake, and lists
 /// its tools.
-async fn connect_one(server: &McpServer) -> Result<(Client, Vec<Value>)> {
+async fn connect_one(
+    server: &McpServer,
+    changed: Option<ToolsChanged>,
+) -> Result<(Client, Vec<Value>)> {
     let client = match (&server.command, &server.url) {
         (Some(command), None) => {
             if command.trim().is_empty() {
                 bail!("command is empty");
             }
-            Client::Stdio(Arc::new(StdioClient::spawn(server, command).await?))
+            Client::Stdio(Arc::new(
+                StdioClient::spawn(server, command, changed).await?,
+            ))
         }
         (None, Some(url)) => {
             if url.trim().is_empty() {
                 bail!("url is empty");
             }
-            Client::Http(Arc::new(HttpClient::new(server, url)?))
+            Client::Http(Arc::new(HttpClient::new(server, url, changed)?))
         }
         (Some(_), Some(_)) => bail!("set either command or url, not both"),
         (None, None) => bail!("needs a command (stdio) or a url (streamable HTTP)"),
@@ -473,6 +657,8 @@ struct StdioInner {
     name: String,
     stdin: AsyncMutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    changed: Option<ToolsChanged>,
+    closed: AtomicBool,
 }
 
 struct StdioClient {
@@ -490,7 +676,11 @@ impl Drop for StdioClient {
 }
 
 impl StdioClient {
-    async fn spawn(server: &McpServer, command: &str) -> Result<Self> {
+    async fn spawn(
+        server: &McpServer,
+        command: &str,
+        changed: Option<ToolsChanged>,
+    ) -> Result<Self> {
         let name = server.name.trim().to_owned();
         let mut process = Grouped::new(command);
         process
@@ -516,6 +706,8 @@ impl StdioClient {
             name: name.clone(),
             stdin: AsyncMutex::new(Some(stdin)),
             pending: Mutex::new(HashMap::new()),
+            changed,
+            closed: AtomicBool::new(false),
         });
         if let Some(stderr) = child.take_stderr() {
             let name = name.clone();
@@ -543,33 +735,41 @@ impl StdioClient {
                                 debug!(server = %name, "ignoring non-JSON MCP output");
                                 continue;
                             };
-                            let Some(id) = value.get("id").and_then(Value::as_u64) else {
-                                continue;
-                            };
-                            if let Some(method) = value.get("method").and_then(Value::as_str) {
-                                // A server-initiated request: answer `ping`,
-                                // refuse anything else, so it is never left
-                                // waiting on this client.
-                                let reply = if method == "ping" {
-                                    json!({"jsonrpc": "2.0", "id": id, "result": {}})
-                                } else {
-                                    json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": {"code": -32601, "message": "Method not found"},
-                                    })
-                                };
-                                let mut stdin = inner.stdin.lock().await;
-                                if let Some(stdin) = stdin.as_mut()
-                                    && let Err(error) =
-                                        stdin.write_all(format!("{reply}\n").as_bytes()).await
-                                {
-                                    debug!(server = %name, error = %error, "replying to MCP server request failed");
+                            let id = value.get("id").and_then(Value::as_u64);
+                            let method = value.get("method").and_then(Value::as_str);
+                            match (id, method) {
+                                (Some(id), Some(method)) => {
+                                    // A server-initiated request: answer `ping`,
+                                    // refuse anything else, so it is never left
+                                    // waiting on this client.
+                                    let reply = if method == "ping" {
+                                        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                                    } else {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {"code": -32601, "message": "Method not found"},
+                                        })
+                                    };
+                                    let mut stdin = inner.stdin.lock().await;
+                                    if let Some(stdin) = stdin.as_mut()
+                                        && let Err(error) =
+                                            stdin.write_all(format!("{reply}\n").as_bytes()).await
+                                    {
+                                        debug!(server = %name, error = %error, "replying to MCP server request failed");
+                                    }
                                 }
-                                continue;
-                            }
-                            if let Some(sender) = inner.pending.lock().remove(&id) {
-                                let _ = sender.send(Ok(value));
+                                (Some(id), None) => {
+                                    if let Some(sender) = inner.pending.lock().remove(&id) {
+                                        let _ = sender.send(Ok(value));
+                                    }
+                                }
+                                (None, Some("notifications/tools/list_changed")) => {
+                                    if let Some(changed) = &inner.changed {
+                                        changed();
+                                    }
+                                }
+                                (None, _) => {}
                             }
                         }
                         Ok(None) => break,
@@ -579,6 +779,7 @@ impl StdioClient {
                         }
                     }
                 }
+                inner.closed.store(true, Ordering::SeqCst);
                 let pending: Vec<_> = inner.pending.lock().drain().collect();
                 for (_, sender) in pending {
                     let _ = sender.send(Err(format!("MCP server '{name}' closed its connection")));
@@ -606,6 +807,9 @@ impl StdioClient {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
+        if self.inner.closed.load(Ordering::SeqCst) {
+            bail!("MCP server '{}' closed its connection", self.inner.name);
+        }
         self.inner.pending.lock().insert(id, sender);
         let payload = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(error) = self.write_line(&payload.to_string()).await {
@@ -646,10 +850,11 @@ struct HttpClient {
     next_id: AtomicU64,
     session: Mutex<Option<String>>,
     protocol: Mutex<Option<String>>,
+    changed: Option<ToolsChanged>,
 }
 
 impl HttpClient {
-    fn new(server: &McpServer, url: &str) -> Result<Self> {
+    fn new(server: &McpServer, url: &str, changed: Option<ToolsChanged>) -> Result<Self> {
         let name = server.name.trim().to_owned();
         let url = reqwest::Url::parse(url).context("invalid MCP server url")?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -671,6 +876,7 @@ impl HttpClient {
             next_id: AtomicU64::new(1),
             session: Mutex::new(None),
             protocol: Mutex::new(None),
+            changed,
         })
     }
 
@@ -777,6 +983,7 @@ impl HttpClient {
             );
         }
         let value: Value = serde_json::from_slice(&bytes).context("decoding MCP reply as JSON")?;
+        notify_list_changed(&value, &self.changed);
         Ok(Some(value))
     }
 
@@ -811,6 +1018,9 @@ impl HttpClient {
                     if event.trim().is_empty() {
                         continue;
                     }
+                    if let Ok(value) = serde_json::from_str::<Value>(&event) {
+                        notify_list_changed(&value, &self.changed);
+                    }
                     if let Some(value) = matching_reply(&event, expected_id) {
                         return Ok(value);
                     }
@@ -834,6 +1044,28 @@ impl HttpClient {
             "MCP server '{}' closed its stream without answering id {expected_id}",
             self.name
         )
+    }
+}
+
+/// Calls the tools-changed callback for a `notifications/tools/list_changed`
+/// notification delivered in a response body or event.
+fn notify_list_changed(value: &Value, changed: &Option<ToolsChanged>) {
+    let Some(changed) = changed else {
+        return;
+    };
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                notify_list_changed(item, &Some(changed.clone()));
+            }
+        }
+        other
+            if other.get("method").and_then(Value::as_str)
+                == Some("notifications/tools/list_changed") =>
+        {
+            changed();
+        }
+        _ => {}
     }
 }
 
@@ -1166,5 +1398,120 @@ done
         );
         drop(seen);
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tools_list_changed_notification_refreshes_tools_and_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("changed");
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      if [ -f "$FLAG" ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo"},{"name":"extra","description":"Extra"}]}}'
+      else
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo"}]}}'
+      fi
+      ;;
+    *'"method":"tools/call"'*)
+      touch "$FLAG"
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"called"}]}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+      ;;
+  esac
+done
+"#;
+        let server = McpServer {
+            name: "dyn".into(),
+            command: Some("sh".into()),
+            args: vec!["-c".into(), script.into()],
+            env: std::collections::BTreeMap::from([(
+                "FLAG".into(),
+                flag.to_string_lossy().into_owned(),
+            )]),
+            ..McpServer::default()
+        };
+        let settings = Settings {
+            servers: vec![server],
+        };
+        let mcp = Mcp::default();
+        mcp.ensure(&settings).await;
+        assert_eq!(mcp.specs().len(), 1);
+        assert_eq!(mcp.generation(), 0);
+        let target = mcp.target("mcp__dyn__echo").expect("published");
+        let result = call_tool(&target, "mcp__dyn__echo", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"], "called");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if mcp.specs().len() == 2 && mcp.generation() >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "list_changed did not refresh tools: {:?}",
+                mcp.specs().iter().map(|s| &s.name).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let names: Vec<String> = mcp.specs().into_iter().map(|spec| spec.name).collect();
+        assert_eq!(names, vec!["mcp__dyn__echo", "mcp__dyn__extra"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_connection_is_reconnected_once_for_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo"}]}}'
+      ;;
+    *'"method":"tools/call"'*)
+      echo call >> "$CALLS"
+      if [ "$(wc -l < "$CALLS")" -eq 1 ]; then
+        exit 1
+      fi
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"reconnected"}]}}'
+      ;;
+  esac
+done
+"#;
+        let server = McpServer {
+            name: "flaky".into(),
+            command: Some("sh".into()),
+            args: vec!["-c".into(), script.into()],
+            env: std::collections::BTreeMap::from([(
+                "CALLS".into(),
+                calls.to_string_lossy().into_owned(),
+            )]),
+            ..McpServer::default()
+        };
+        let settings = Settings {
+            servers: vec![server],
+        };
+        let mcp = Mcp::default();
+        mcp.ensure(&settings).await;
+        let target = mcp.target("mcp__flaky__echo").expect("published");
+        let first = call_tool(&target, "mcp__flaky__echo", json!({})).await;
+        assert!(first.is_err(), "first call must fail on the closed server");
+        // `call` reconnects through the same public entry point used by the host.
+        assert!(mcp.refresh_server("flaky").await);
+        let target = mcp.target("mcp__flaky__echo").expect("republished");
+        let result = call_tool(&target, "mcp__flaky__echo", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"], "reconnected");
     }
 }

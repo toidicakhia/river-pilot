@@ -97,6 +97,10 @@ static PENDING: AtomicI32 = AtomicI32::new(0);
 /// before any thread starts.
 pub fn run_or_enable() {
     #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(crate::sandbox::HELPER_FLAG)) {
+        std::process::exit(crate::sandbox::run_helper());
+    }
+    #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(NO_EXEC_FLAG)) {
         std::process::exit(run_no_exec_sandbox_compat());
     }

@@ -56,6 +56,7 @@ fn assert_resolution(store: &Store, owner: &str, id: &str, reason: &str) -> Resu
                 id: None,
                 view: Some(view),
                 before: None,
+                query: None,
             },
         )?;
         let resolved = read["resolvedNeeds"]
@@ -623,6 +624,7 @@ fn pr_approvals_follow_pr_lifecycle_and_decisions_outlive_it() -> Result<()> {
                     id: None,
                     view: Some(ThreadView::Records),
                     before: None,
+                    query: None,
                 },
             )?;
             for decision in records["humanDecisions"].as_array().unwrap() {
@@ -1030,6 +1032,7 @@ fn subtree_pr_ownership_state_and_read_thread_share_the_same_items() -> Result<(
                 id: None,
                 view: Some(view),
                 before: None,
+                query: None,
             },
         )?;
         assert_eq!(read["needsHuman"], json!([need]));
@@ -1520,6 +1523,7 @@ async fn notifications_create_one_nonblocking_question_per_decision_with_request
             id: None,
             view: Some(ThreadView::Records),
             before: None,
+            query: None,
         },
     )?;
     for need in needs {
@@ -1807,6 +1811,7 @@ fn completed_human_requests_keep_decisions_pending_including_threads_acting_for_
                 id: None,
                 view: Some(ThreadView::State),
                 before: None,
+                query: None,
             },
         )?;
         assert_eq!(read["resolvedNeeds"], json!([]));
@@ -3457,6 +3462,7 @@ fn read_thread_on_a_reader_leaves_a_settled_need_for_the_writer() -> Result<()> 
                 id: None,
                 view: Some(view),
                 before: None,
+                query: None,
             },
         )?;
     }

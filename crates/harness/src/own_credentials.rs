@@ -101,6 +101,8 @@ pub(crate) fn refusal(cwd: &Path, operation: &Operation) -> Option<String> {
         | Operation::WriteFile { path, .. } => opens(path),
         Operation::EditFile { edits } => edits.iter().find_map(|edit| opens(&edit.path)),
         Operation::Search(args) => args.paths.iter().find_map(|path| opens(path)),
+        Operation::Glob(args) => args.path.as_deref().and_then(opens),
+        Operation::ListDir(args) => args.path.as_deref().and_then(opens),
         Operation::Host { name, arguments } => {
             let path = host_path(name, arguments)?;
             let base = match name.as_str() {

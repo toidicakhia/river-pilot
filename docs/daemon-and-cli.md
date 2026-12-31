@@ -328,6 +328,15 @@ cgroup does not stop the daemon. Without a user manager (macOS, most containers)
 tool commands run in River Pilot's own process tree, and River Pilot logs why
 once at startup.
 
+On macOS each shell tool command inherits an address-space limit (`RLIMIT_AS`)
+of 90% of physical RAM, so a runaway allocation fails inside that command
+rather than in the daemon or the machine. On Windows each command's Job Object
+carries a job-wide memory limit of 90% of physical RAM through
+`JOB_OBJECT_LIMIT_JOB_MEMORY`, so the command and its descendants are reclaimed
+together when they exceed it. Both limits are fixed when the daemon starts.
+The opt-in shell sandbox in `sandbox.toml` adds filesystem-write (and optional
+network) confinement on Linux and macOS ([Settings](settings.md#shell-sandbox)).
+
 `just daemon` cross-compiles the daemon for Linux x86_64 and aarch64 with
 `cargo-zigbuild` into `~/.local/share/river-pilot/daemon-dev`, where `just dev`
 points `RIVER_PILOT_DAEMON_DIR`; the desktop bundle ships them under

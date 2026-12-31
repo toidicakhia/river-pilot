@@ -1603,6 +1603,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS thread_answers_items_extra ON thread_answers_items(thread_id) WHERE extra_paired_ids IS NOT NULL;
             CREATE TABLE IF NOT EXISTS thread_answers_through(thread_id TEXT PRIMARY KEY, through INTEGER NOT NULL, moves INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS items(thread_id TEXT REFERENCES threads(id), id TEXT, body TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(thread_id,id));
+            CREATE TABLE IF NOT EXISTS file_touches(thread_id TEXT NOT NULL REFERENCES threads(id), path TEXT NOT NULL, touched_at TEXT NOT NULL, PRIMARY KEY(thread_id,path));
+            CREATE TABLE IF NOT EXISTS file_touch_warnings(a TEXT NOT NULL, b TEXT NOT NULL, path TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(a,b,path));
+            CREATE INDEX IF NOT EXISTS file_touches_path ON file_touches(path);
+            CREATE TABLE IF NOT EXISTS thread_token_usage(thread_id TEXT PRIMARY KEY REFERENCES threads(id), tokens INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS queued_messages(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), thread_id TEXT REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), thread_id TEXT REFERENCES threads(id), kind TEXT NOT NULL, text TEXT NOT NULL, data TEXT NOT NULL, source TEXT UNIQUE);
@@ -3179,6 +3183,128 @@ impl Store {
         Ok(utc_now())
     }
 
+    /// Records that `thread_id` edited `path`, normalized to its repository
+    /// and workspace-relative path so sibling worktrees compare equal. Returns
+    /// the threads in the same warp (or among the same parent's children) that
+    /// previously touched the same path, once per pair and path.
+    pub fn record_file_touch(
+        &mut self,
+        thread_id: &str,
+        path: &str,
+    ) -> Result<Vec<crate::collisions::FileCollision>> {
+        let thread = self.thread(thread_id)?;
+        let siblings: Vec<String> = self.with_threads(|threads| {
+            threads
+                .iter()
+                .filter(|other| {
+                    other.id != thread_id
+                        && !other.deleted
+                        && other.placement != crate::model::Placement::Retired
+                        && same_touch_group(&thread, other)
+                })
+                .map(|other| other.id.clone())
+                .collect()
+        })?;
+        let (key, shown) = crate::collisions::touch_key(&thread, path);
+        let now = self.now()?;
+        self.atomically("record_file_touch", |store| {
+            store.conn.execute(
+                "INSERT INTO file_touches(thread_id,path,touched_at) VALUES(?1,?2,?3)
+                 ON CONFLICT(thread_id,path) DO UPDATE SET touched_at=excluded.touched_at",
+                params![thread_id, &key, &now],
+            )?;
+            let mut collisions = Vec::new();
+            for other in siblings {
+                let touched: bool = store.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM file_touches WHERE thread_id=?1 AND path=?2)",
+                    params![&other, &key],
+                    |row| row.get(0),
+                )?;
+                if !touched {
+                    continue;
+                }
+                let (a, b) = if thread_id < other.as_str() {
+                    (thread_id, other.as_str())
+                } else {
+                    (other.as_str(), thread_id)
+                };
+                let inserted = store.conn.execute(
+                    "INSERT OR IGNORE INTO file_touch_warnings(a,b,path,at) VALUES(?1,?2,?3,?4)",
+                    params![a, b, &key, &now],
+                )?;
+                if inserted > 0 {
+                    collisions.push(crate::collisions::FileCollision {
+                        other,
+                        path: shown.clone(),
+                    });
+                }
+            }
+            Ok(collisions)
+        })
+    }
+
+    /// For tests: every warned collision pair stored for `path`.
+    #[cfg(test)]
+    pub(crate) fn file_touch_warning_count(&self, a: &str, b: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM file_touch_warnings WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
+            params![a, b],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Adds `tokens` to a thread's lifetime usage and returns its new total,
+    /// plus `(warp id, warp total)` when the thread belongs to a warp.
+    pub fn add_token_usage(
+        &mut self,
+        thread_id: &str,
+        tokens: u64,
+    ) -> Result<(u64, Option<(String, u64)>)> {
+        let thread = self.thread(thread_id)?;
+        let warp = thread.warp.clone();
+        let warp_ids: Vec<String> = match &warp {
+            Some(warp) => self.with_threads(|threads| {
+                threads
+                    .iter()
+                    .filter(|other| !other.deleted && other.warp.as_deref() == Some(warp.as_str()))
+                    .map(|other| other.id.clone())
+                    .collect()
+            })?,
+            None => Vec::new(),
+        };
+        self.atomically("add_token_usage", |store| {
+            store.conn.execute(
+                "INSERT INTO thread_token_usage(thread_id,tokens) VALUES(?1,?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET tokens=tokens+excluded.tokens",
+                params![thread_id, i64::try_from(tokens).unwrap_or(i64::MAX)],
+            )?;
+            let thread_total: i64 = store.conn.query_row(
+                "SELECT tokens FROM thread_token_usage WHERE thread_id=?1",
+                [thread_id],
+                |row| row.get(0),
+            )?;
+            let warp_total = match &warp {
+                Some(warp) => {
+                    let mut total = 0u64;
+                    for id in &warp_ids {
+                        let value: Option<i64> = store
+                            .conn
+                            .query_row(
+                                "SELECT tokens FROM thread_token_usage WHERE thread_id=?1",
+                                [id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        total = total.saturating_add(value.unwrap_or(0).max(0) as u64);
+                    }
+                    Some((warp.clone(), total))
+                }
+                None => None,
+            };
+            Ok((thread_total.max(0) as u64, warp_total))
+        })
+    }
+
     pub fn thread(&self, id: &str) -> Result<Thread> {
         self.find_thread(id)?.context("Thread not found")
     }
@@ -3731,6 +3857,65 @@ impl Store {
             page["latestReplyId"] = json!(latest_reply_id);
         }
         Ok(page)
+    }
+
+    /// One page (newest matches first, returned oldest-to-newest) of the
+    /// thread's transcript whose text, tool arguments or tool output contains
+    /// every whitespace-separated word of `query`, case-insensitively. Pages
+    /// back until `limit` matches are found or history ends; `before` is the
+    /// cursor for the next older page of matches.
+    pub fn transcript_search(&self, id: &str, before: Option<i64>, query: &str) -> Result<Value> {
+        const LIMIT: usize = 100;
+        let query = query.trim();
+        if query.is_empty() {
+            anyhow::bail!("transcript search query must not be empty");
+        }
+        if query.chars().count() > 500 {
+            anyhow::bail!("transcript search query is limited to 500 characters");
+        }
+        let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if terms.len() > 20 {
+            anyhow::bail!("transcript search query has more than 20 words");
+        }
+        self.thread(id)?;
+        let mut matches: Vec<Value> = Vec::new();
+        let mut cursor = before;
+        let mut next_before = None;
+        loop {
+            let page = self.transcript_page_with_options(id, cursor, false, false)?;
+            let items = page["items"].as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                next_before = None;
+                break;
+            }
+            let mut stopped = false;
+            for item in items.iter().rev() {
+                if transcript_item_matches(item, &terms) {
+                    matches.push(item.clone());
+                    if matches.len() == LIMIT {
+                        next_before = item["seq"].as_i64();
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+            cursor = page["before"].as_i64();
+            next_before = cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        matches.reverse();
+        Ok(json!({
+            "threadId": id,
+            "items": matches,
+            "related": [],
+            "before": next_before,
+            "query": query,
+        }))
     }
 
     /// Every item of thread `id` from seq `from` through `through` (to its
@@ -9005,4 +9190,43 @@ pub(crate) fn apply_unread_items_backfill_chunk(
     )?;
     tx.commit()?;
     Ok(chunk.done)
+}
+
+fn same_touch_group(a: &Thread, b: &Thread) -> bool {
+    if let Some(warp) = &a.warp {
+        return b.warp.as_deref() == Some(warp.as_str());
+    }
+    let Some(parent) = &a.parent else {
+        return false;
+    };
+    b.id == *parent || (b.warp.is_none() && b.parent.as_deref() == Some(parent.as_str()))
+}
+
+/// Whether `item`'s user-visible text, tool details or structured message
+/// contain every lowercased word in `terms`.
+fn transcript_item_matches(item: &Value, terms: &[String]) -> bool {
+    fn push_text(haystack: &mut String, value: Option<&Value>) {
+        match value {
+            Some(Value::String(text)) => {
+                haystack.push_str(text);
+                haystack.push('\n');
+            }
+            Some(Value::Null) | None => {}
+            Some(other) => {
+                haystack.push_str(&other.to_string());
+                haystack.push('\n');
+            }
+        }
+    }
+    let mut haystack = String::new();
+    push_text(&mut haystack, item.get("text"));
+    push_text(&mut haystack, item.get("message"));
+    if let Some(tool) = item.get("tool") {
+        push_text(&mut haystack, tool.get("name"));
+        push_text(&mut haystack, tool.get("arguments"));
+        push_text(&mut haystack, tool.get("output"));
+        push_text(&mut haystack, tool.get("execTrace"));
+    }
+    let haystack = haystack.to_lowercase();
+    terms.iter().all(|term| haystack.contains(term))
 }

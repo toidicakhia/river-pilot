@@ -435,6 +435,7 @@ async fn all_readers_resolve_newer_live_running_item_and_preserve_invariants() -
             id: Some(tid.clone()),
             view: Some(ThreadView::Transcript),
             before: None,
+            query: None,
         },
     )?;
     assert_eq!(

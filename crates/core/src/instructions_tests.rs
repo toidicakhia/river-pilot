@@ -136,6 +136,7 @@ fn instructions_file_is_read_on_each_call_mirrored_as_text_and_fails_loudly_when
             id: None,
             view: None,
             before: None,
+            query: None,
         },
     )?;
     assert_eq!(details["thread"]["instructionsFile"], json!(absolute));
@@ -180,6 +181,7 @@ fn standing_orders_are_kept_beside_the_file_and_join_the_text_when_the_file_is_c
             id: None,
             view: None,
             before: None,
+            query: None,
         },
     )?;
     assert_eq!(own["thread"]["standingOrders"], "Order A");

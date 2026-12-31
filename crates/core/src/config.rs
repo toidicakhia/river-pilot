@@ -243,6 +243,13 @@ pub struct Config {
     /// rollback-compatible `config.toml` schema.
     #[serde(skip)]
     pub compaction: Compaction,
+    /// Token budgets from `budgets.toml`, never in the strict,
+    /// rollback-compatible `config.toml` schema.
+    #[serde(skip)]
+    pub budgets: Budgets,
+    /// Opt-in shell sandbox from `sandbox.toml`.
+    #[serde(skip)]
+    pub sandbox: SandboxSettings,
     /// Model Context Protocol servers from `mcp.toml`, never in the strict,
     /// rollback-compatible `config.toml` schema and never sent to clients
     /// (it may carry tokens).
@@ -1244,6 +1251,62 @@ pub enum KeepWorktrees {
 
 impl_side_file!(WorktreeCleanup, "worktree-cleanup.toml", "worktree cleanup");
 
+/// Token budgets from `budgets.toml`. A hard cap pauses a thread (and its
+/// queue) after the model call that crosses it; `0` disables a cap. The
+/// warning posts a peer note at `warnPercent` of a cap.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Budgets {
+    /// Total model tokens (input + output) a single thread may use; 0 disables.
+    pub max_thread_tokens: u64,
+    /// Total model tokens all threads in one warp may use together; 0 disables.
+    pub max_warp_tokens: u64,
+    /// Percentage of a limit at which the thread gets one warning; 0 disables.
+    pub warn_percent: u8,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            max_thread_tokens: 0,
+            max_warp_tokens: 0,
+            warn_percent: 80,
+        }
+    }
+}
+
+impl Budgets {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("budgets.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+}
+
+/// Shell sandbox settings from `sandbox.toml`. Off by default. When
+/// `confineShell` is on, shell tool commands may write only under the thread's
+/// workspace, its private TMPDIR and captures directory, and (with
+/// `denyNetwork`) have network access blocked (Linux Landlock/bubblewrap and
+/// macOS Seatbelt; Windows commands fail while this is on).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct SandboxSettings {
+    pub confine_shell: bool,
+    pub deny_network: bool,
+}
+
+impl SandboxSettings {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("sandbox.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+}
+
 /// Opt-in agent memory (`crate::memory`): while `enabled`, threads that
 /// consume memory see the user's remembered directives on every model call,
 /// and the Memory view and its tools are offered. Off keeps the store intact
@@ -2052,6 +2115,8 @@ impl Default for Config {
             worktree_timeout: WorktreeTimeout::default(),
             steering: Steering::default(),
             compaction: Compaction::default(),
+            budgets: Budgets::default(),
+            sandbox: SandboxSettings::default(),
             mcp: Mcp::default(),
             ticks: Ticks::default(),
             http: Http::default(),
@@ -2706,6 +2771,8 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
     config.compaction = Compaction::load(path)?;
+    config.budgets = Budgets::load(path)?;
+    config.sandbox = SandboxSettings::load(path)?;
     config.mcp = Mcp::load(path)?;
     config.ticks = Ticks::load(path)?;
     config.http = Http::load(path)?;

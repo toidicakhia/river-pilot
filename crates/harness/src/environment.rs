@@ -976,7 +976,9 @@ fn apply_linux_landlock_restrict_self_with<S: LandlockSyscalls>(
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_landlock_restrict_self(ruleset_fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+pub(crate) fn apply_linux_landlock_restrict_self(
+    ruleset_fd: std::os::unix::io::RawFd,
+) -> std::io::Result<()> {
     apply_linux_landlock_restrict_self_with(&KernelLandlock, ruleset_fd)
 }
 

@@ -5107,6 +5107,7 @@ fn read_thread_records_bounds_history_and_leans_prs_while_details_and_state_stay
             id: None,
             view: Some(crate::records::ThreadView::Records),
             before: None,
+            query: None,
         },
     )?;
     // Requests: 2 active + 5 newest completed = 7, oldest-to-newest.
@@ -5197,6 +5198,7 @@ fn read_thread_records_bounds_history_and_leans_prs_while_details_and_state_stay
             id: None,
             view: Some(crate::records::ThreadView::State),
             before: None,
+            query: None,
         },
     )?;
     for key in [
@@ -5282,6 +5284,7 @@ fn read_thread_records_backfills_legacy_decision_answers_past_question_cap() -> 
             id: None,
             view: Some(crate::records::ThreadView::Records),
             before: None,
+            query: None,
         },
     )?;
     // Question history is bounded to newest 5, trimming the oldest 2 question items.
@@ -5949,6 +5952,7 @@ fn read_thread_state_batches_queries_independently_of_child_count_and_skips_unre
                 id: Some(captain.clone()),
                 view: Some(ThreadView::State),
                 before: None,
+                query: None,
             },
         )
     };
@@ -6046,6 +6050,7 @@ fn read_thread_state_batches_queries_independently_of_child_count_and_skips_unre
             id: None,
             view: Some(ThreadView::State),
             before: None,
+            query: None,
         },
     )?;
     assert_eq!(scoped_state["children"].as_array().unwrap().len(), 40);
@@ -6540,5 +6545,49 @@ fn log_tbl_entries_stay_whole_across_rollback_and_reupgrade() -> Result<()> {
     assert_eq!(tbl_backfill(&store.conn)?, (0, false));
     finish_tbl_backfill(&mut store, 13)?;
     assert_tbl_entries_match_log(&store.conn)?;
+    Ok(())
+}
+
+#[test]
+fn read_thread_transcript_query_filters_matches_and_requires_transcript_view() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    for (item_id, kind, text) in [
+        ("u1", "user", "find ROTATION_INTERVAL_SECONDS"),
+        ("a1", "assistant", "The value is 47."),
+        ("a2", "assistant", "Unrelated reply"),
+    ] {
+        store.event(&json!({"kind":"item","threadId":id,"item":{
+            "id":item_id,"threadId":id,"kind":kind,"state":"complete","text":text
+        }}))?;
+    }
+    let page = store.read_thread(
+        &id,
+        crate::records::ReadThread {
+            id: Some(id.clone()),
+            view: Some(crate::records::ThreadView::Transcript),
+            before: None,
+            query: Some("value 47".to_owned()),
+        },
+    )?;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "a1");
+    assert_eq!(page["query"], "value 47");
+
+    let err = store
+        .read_thread(
+            &id,
+            crate::records::ReadThread {
+                id: Some(id.clone()),
+                view: Some(crate::records::ThreadView::Records),
+                before: None,
+                query: Some("value".to_owned()),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("view=transcript"), "{err}");
     Ok(())
 }

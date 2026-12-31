@@ -68,17 +68,25 @@ unsafe impl Send for JobHandle {}
 unsafe impl Sync for JobHandle {}
 
 impl JobHandle {
-    fn new(kill_on_close: bool) -> io::Result<Self> {
+    fn new(kill_on_close: bool, memory_limit: Option<u64>) -> io::Result<Self> {
         // SAFETY: creating an anonymous job object with default security attributes.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
         let job = Self(handle);
-        if kill_on_close {
+        if kill_on_close || memory_limit.is_some() {
             // SAFETY: zero-initializing POD Win32 struct and setting its LimitFlags.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let mut flags = 0u32;
+            if kill_on_close {
+                flags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            if let Some(limit) = memory_limit {
+                flags |= 0x0000_0200; // JOB_OBJECT_LIMIT_JOB_MEMORY
+                info.JobMemoryLimit = limit as usize;
+            }
+            info.BasicLimitInformation.LimitFlags = flags;
             let ok = unsafe {
                 SetInformationJobObject(
                     job.0,
@@ -379,6 +387,7 @@ fn attach_and_resume(
     pid: u32,
     raw_handle: HANDLE,
     leftovers: Leftovers,
+    memory_limit: Option<u64>,
 ) -> io::Result<(Option<Arc<JobHandle>>, Arc<ProcessHandle>)> {
     #[cfg(feature = "test-hooks")]
     reached(Paused::Created, pid);
@@ -386,7 +395,7 @@ fn attach_and_resume(
     let job = if leftovers == Leftovers::Shared {
         None
     } else {
-        let job = match JobHandle::new(leftovers == Leftovers::Kill) {
+        let job = match JobHandle::new(leftovers == Leftovers::Kill, memory_limit) {
             Ok(job) => job,
             Err(error) => {
                 leader.terminate();
@@ -643,7 +652,7 @@ impl Owned {
         let pid = child.id();
         let raw_handle = child.as_raw_handle();
         let (job, leader) = if suspended {
-            match attach_and_resume(pid, raw_handle, leftovers) {
+            match attach_and_resume(pid, raw_handle, leftovers, None) {
                 Ok(handles) => handles,
                 Err(error) => {
                     let _ = child.kill();
@@ -869,7 +878,16 @@ pub struct GroupChild {
 #[cfg(feature = "tokio")]
 impl GroupChild {
     #[track_caller]
-    pub(crate) fn spawn(mut command: Command, leftovers: Leftovers) -> io::Result<Self> {
+    pub(crate) fn spawn(command: Command, leftovers: Leftovers) -> io::Result<Self> {
+        Self::spawn_with_memory_limit(command, leftovers, None)
+    }
+
+    fn spawn_with_memory_limit(
+        command: Command,
+        leftovers: Leftovers,
+        memory_limit: Option<u64>,
+    ) -> io::Result<Self> {
+        let mut command = command;
         may_spawn();
         refuse_after_interrupt();
         let suspended = leftovers != Leftovers::Shared;
@@ -889,7 +907,7 @@ impl GroupChild {
         let (job, leader, serial) = match (pid, child.raw_handle()) {
             (Some(pid), Some(raw_handle)) => {
                 let (job, leader) = if suspended {
-                    match attach_and_resume(pid, raw_handle, leftovers) {
+                    match attach_and_resume(pid, raw_handle, leftovers, memory_limit) {
                         Ok(handles) => handles,
                         Err(error) => {
                             let _ = child.start_kill();
@@ -930,6 +948,15 @@ impl GroupChild {
     #[track_caller]
     pub fn adopt(command: Command, leftovers: Leftovers) -> io::Result<Self> {
         Self::spawn(command, leftovers)
+    }
+
+    #[track_caller]
+    pub fn adopt_with_memory_limit(
+        command: Command,
+        leftovers: Leftovers,
+        memory_limit: Option<u64>,
+    ) -> io::Result<Self> {
+        Self::spawn_with_memory_limit(command, leftovers, memory_limit)
     }
 
     pub fn signaller(&self) -> GroupSignal {

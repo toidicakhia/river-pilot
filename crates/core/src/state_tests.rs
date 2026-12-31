@@ -779,6 +779,7 @@ fn state_and_read_thread_payload_hygiene_benchmark() -> Result<()> {
             id: None,
             view: Some(crate::records::ThreadView::Records),
             before: None,
+            query: None,
         },
     )?;
     let full_details = store.details(&cos)?;
@@ -948,6 +949,7 @@ fn resolved_decision_keeps_recorded_answer_in_state_and_read_thread() -> Result<
             id: None,
             view: Some(crate::records::ThreadView::Records),
             before: None,
+            query: None,
         },
     )?;
     let rec_resolved = &records["resolvedNeeds"][0];

@@ -10460,3 +10460,101 @@ fn enriched_running_placeholder_persists_as_placeholder_item_and_stays_unfinishe
     );
     Ok(())
 }
+
+#[test]
+fn transcript_search_matches_text_and_tool_output_case_insensitively_and_pages() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    for (item_id, kind, text) in [
+        ("u1", "user", "Please check MAX_RETRIES"),
+        ("a1", "assistant", "Looking now."),
+        ("t1", "tool", "read_file config.rs"),
+        ("a2", "assistant", "It is 47."),
+    ] {
+        store.event(&json!({"kind":"item","threadId":id,"item":{
+            "id":item_id,"threadId":id,"kind":kind,"state":"complete","text":text
+        }}))?;
+    }
+    store.event(&json!({"kind":"item","threadId":id,"item":{
+        "id":"t2","threadId":id,"kind":"tool","state":"complete","text":"grep",
+        "tool":{"name":"bash","arguments":{"command":"rg needle"},"output":"found NEEDLE in src/lib.rs"}
+    }}))?;
+
+    let found = store.transcript_search(&id, None, "max_retries")?;
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+    assert_eq!(found["items"][0]["id"], "u1");
+    assert_eq!(found["query"], "max_retries");
+    assert!(found["before"].is_null());
+
+    let tool = store.transcript_search(&id, None, "needle src/lib.rs")?;
+    assert_eq!(tool["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tool["items"][0]["id"], "t2");
+    assert!(tool["items"][0]["seq"].as_i64().is_some());
+
+    let newest_first = store.transcript_search(&id, None, "47")?;
+    assert_eq!(newest_first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(newest_first["items"][0]["id"], "a2");
+
+    assert!(store.transcript_search(&id, None, "   ").is_err());
+    assert!(store.transcript_search("missing", None, "x").is_err());
+
+    // A full page of matches returns the oldest match's seq as the cursor.
+    let many = create(&mut store, root.path())?;
+    for index in 0..105 {
+        store.event(&json!({"kind":"item","threadId":many,"item":{
+            "id":format!("m{index}"),"threadId":many,"kind":"assistant","state":"complete",
+            "text":format!("match number {index}")
+        }}))?;
+    }
+    let first = store.transcript_search(&many, None, "match")?;
+    assert_eq!(first["items"].as_array().unwrap().len(), 100);
+    assert_eq!(first["items"][0]["id"], "m5");
+    assert_eq!(first["items"][99]["id"], "m104");
+    let cursor = first["before"].as_i64().expect("older matches cursor");
+    let second = store.transcript_search(&many, Some(cursor), "match")?;
+    assert_eq!(second["items"].as_array().unwrap().len(), 5);
+    assert_eq!(second["items"][0]["id"], "m0");
+    assert_eq!(second["items"][4]["id"], "m4");
+    assert!(second["before"].is_null());
+    Ok(())
+}
+
+#[test]
+fn file_touches_warn_once_per_warp_pair_and_token_usage_sums_by_warp() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let a = create(&mut store, root.path())?;
+    let b = create(&mut store, root.path())?;
+    let c = create(&mut store, root.path())?;
+    let w1 = store.create_warp("One")?;
+    let w2 = store.create_warp("Two")?;
+    for (id, warp) in [(&a, Some(&w1.id)), (&b, Some(&w1.id)), (&c, Some(&w2.id))] {
+        let mut thread = store.thread(id)?;
+        thread.warp = warp.cloned();
+        store.save_thread(&thread)?;
+    }
+    // Same file path in two threads of one warp warns once per pair, not twice.
+    assert!(store.record_file_touch(&a, "src/lib.rs")?.is_empty());
+    let hit = store.record_file_touch(&b, "src/lib.rs")?;
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].other, a);
+    assert_eq!(hit[0].path, "src/lib.rs");
+    assert!(store.record_file_touch(&b, "src/lib.rs")?.is_empty());
+    // Another warp does not collide.
+    assert!(store.record_file_touch(&c, "src/lib.rs")?.is_empty());
+    assert_eq!(store.file_touch_warning_count(&a, &b)?, 1);
+
+    let (a_total, warp) = store.add_token_usage(&a, 100)?;
+    assert_eq!(a_total, 100);
+    assert_eq!(warp, Some((w1.id.clone(), 100)));
+    let (b_total, warp) = store.add_token_usage(&b, 50)?;
+    assert_eq!(b_total, 50);
+    assert_eq!(warp, Some((w1.id.clone(), 150)));
+    let (_, other_warp) = store.add_token_usage(&c, 70)?;
+    assert_eq!(other_warp, Some((w2.id.clone(), 70)));
+    let (a_total, warp) = store.add_token_usage(&a, 25)?;
+    assert_eq!(a_total, 125);
+    assert_eq!(warp, Some((w1.id.clone(), 175)));
+    Ok(())
+}

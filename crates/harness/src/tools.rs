@@ -68,6 +68,8 @@ pub enum Operation {
         timeout_secs: u64,
     },
     Search(crate::search::Args),
+    Glob(crate::listing::GlobArgs),
+    ListDir(crate::listing::ListDirArgs),
     ReadFile {
         path: String,
         offset: usize,
@@ -105,6 +107,8 @@ impl Operation {
             | Operation::ViewImage { path } => vec![path],
             Operation::EditFile { edits } => edits.iter_mut().map(|edit| &mut edit.path).collect(),
             Operation::Search(args) => args.paths.iter_mut().collect(),
+            Operation::Glob(args) => args.path.iter_mut().collect(),
+            Operation::ListDir(args) => args.path.iter_mut().collect(),
             Operation::Exec { .. }
             | Operation::CancelTool { .. }
             | Operation::Shell { .. }
@@ -116,13 +120,15 @@ impl Operation {
 
     /// Whether a path of this file tool starts with `$TMPDIR` (`tmpdir::expand`).
     pub fn names_tmpdir(&self) -> bool {
-        let names = |path: &String| crate::tmpdir::expand(path, Path::new("/")).is_some();
+        let names = |path: &str| crate::tmpdir::expand(path, Path::new("/")).is_some();
         match self {
             Operation::ReadFile { path, .. }
             | Operation::WriteFile { path, .. }
             | Operation::ViewImage { path } => names(path),
             Operation::EditFile { edits } => edits.iter().any(|edit| names(&edit.path)),
-            Operation::Search(args) => args.paths.iter().any(names),
+            Operation::Search(args) => args.paths.iter().any(|path| names(path)),
+            Operation::Glob(args) => args.path.as_deref().is_some_and(names),
+            Operation::ListDir(args) => args.path.as_deref().is_some_and(names),
             Operation::Exec { .. }
             | Operation::CancelTool { .. }
             | Operation::Shell { .. }
@@ -683,6 +689,18 @@ pub fn builtin_specs() -> Vec<Spec> {
             class: Class::Read,
         },
         Spec {
+            name: "glob".into(),
+            description: "Find files and directories matching a glob pattern, relative to a directory in the workspace. Returns JSON with root, pattern, workspace-relative paths (directories end with `/`), and whether the result was truncated. Respects .gitignore and other ignore files, includes hidden entries except .git, and never follows symlinks.".into(),
+            parameters: parameters_of::<crate::listing::GlobArgs>(),
+            class: Class::Read,
+        },
+        Spec {
+            name: "list_dir".into(),
+            description: "List the direct entries of a directory in the workspace without running a shell. Returns JSON with root, path, sorted entries (name and kind: file, dir, or symlink), and whether the result was truncated. Skips River Pilot's own sign-in and key files.".into(),
+            parameters: parameters_of::<crate::listing::ListDirArgs>(),
+            class: Class::Read,
+        },
+        Spec {
             name: "read_file".into(),
             description: "Read a text file, optionally a line range. Prefer this over cat for files you intend to edit.".into(),
             parameters: parameters_of::<ReadFileArgs>(),
@@ -770,8 +788,10 @@ pub fn available_for_mode(
     (top, all)
 }
 
-const READ_ONLY_BUILTINS: [&str; 6] = [
+const READ_ONLY_BUILTINS: [&str; 8] = [
     "search",
+    "glob",
+    "list_dir",
     "read_file",
     "view_image",
     "compact",
@@ -829,6 +849,8 @@ pub fn confine(cwd: &std::path::Path, operation: &Operation) -> Result<(), Strin
     let paths: Vec<&str> = match operation {
         Operation::ReadFile { path, .. } | Operation::ViewImage { path } => vec![path.as_str()],
         Operation::Search(args) => args.paths.iter().map(String::as_str).collect(),
+        Operation::Glob(args) => vec![args.path.as_deref().unwrap_or(".")],
+        Operation::ListDir(args) => vec![args.path.as_deref().unwrap_or(".")],
         Operation::Exec { .. }
         | Operation::CancelTool { .. }
         | Operation::Compact
@@ -875,6 +897,12 @@ pub fn confine_workspace(cwd: &std::path::Path, operation: &Operation) -> Result
                 check_confined_existing(&root, cwd, path)?;
             }
             Ok(())
+        }
+        Operation::Glob(args) => {
+            check_confined_existing(&root, cwd, args.path.as_deref().unwrap_or("."))
+        }
+        Operation::ListDir(args) => {
+            check_confined_existing(&root, cwd, args.path.as_deref().unwrap_or("."))
         }
         Operation::EditFile { edits } => {
             for edit in edits {
@@ -1016,6 +1044,8 @@ pub fn translate_with_mode(
             }
         }
         "search" => Operation::Search(serde_json::from_value(value).map_err(decode)?),
+        "glob" => Operation::Glob(serde_json::from_value(value).map_err(decode)?),
+        "list_dir" => Operation::ListDir(serde_json::from_value(value).map_err(decode)?),
         "read_file" => {
             let args: ReadFileArgs = serde_json::from_value(value).map_err(decode)?;
             Operation::ReadFile {
@@ -1307,6 +1337,8 @@ mod tests {
             names,
             [
                 "search",
+                "glob",
+                "list_dir",
                 "read_file",
                 "view_image",
                 "compact",

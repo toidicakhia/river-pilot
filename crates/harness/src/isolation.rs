@@ -167,17 +167,24 @@ impl Manager {
     /// daemon a test starts then runs its tool commands in its own cgroup,
     /// and reaches no user manager.
     fn for_the_daemon() -> Option<Self> {
-        let env = |name: &str| std::env::var_os(name);
-        for program in ["systemctl", "systemd-run"] {
-            if let Err(error) = manager_program_in(program, env) {
-                info!(
-                    error = format!("{error:#}"),
-                    "tool commands run in River Pilot's own cgroup"
-                );
-                return None;
-            }
+        #[cfg(target_os = "macos")]
+        {
+            return Some(Self(()));
         }
-        Some(Self(()))
+        #[cfg(not(target_os = "macos"))]
+        {
+            let env = |name: &str| std::env::var_os(name);
+            for program in ["systemctl", "systemd-run"] {
+                if let Err(error) = manager_program_in(program, env) {
+                    info!(
+                        error = format!("{error:#}"),
+                        "tool commands run in River Pilot's own cgroup"
+                    );
+                    return None;
+                }
+            }
+            Some(Self(()))
+        }
     }
 
     /// For the tests that run tool scopes in this machine's own user
@@ -741,35 +748,75 @@ pub fn sweep_command_slices() {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn physical_memory() -> Option<u64> {
+    // SAFETY: `sysconf` only reads the system's configuration.
+    let (pages, page) = unsafe {
+        (
+            nix::libc::sysconf(nix::libc::_SC_PHYS_PAGES),
+            nix::libc::sysconf(nix::libc::_SC_PAGESIZE),
+        )
+    };
+    let pages = u64::try_from(pages).ok().filter(|pages| *pages > 0)?;
+    let page = u64::try_from(page).ok().filter(|page| *page > 0)?;
+    pages.checked_mul(page)
+}
+
 fn start(key: Option<&str>, manager: Manager) -> Result<Option<Arc<Isolation>>> {
-    if !cfg!(target_os = "linux") {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = key;
+        let Some(total) = physical_memory() else {
+            info!("tool commands run without a memory limit: physical memory could not be read");
+            return Ok(None);
+        };
+        let memory_max = (total / 10).saturating_mul(9).max(256 * 1024 * 1024);
+        let isolation = Isolation {
+            slice: String::new(),
+            memory_max,
+            key: String::new(),
+            owner: None,
+            pid: std::process::id(),
+            verbatim: tokio::sync::OnceCell::new(),
+            manager,
+        };
         info!(
-            "tool commands run in River Pilot's own process tree: per-command memory isolation needs systemd on Linux"
+            memory_max,
+            "tool commands run with a per-command address-space limit"
         );
-        return Ok(None);
+        return Ok(Some(Arc::new(isolation)));
     }
-    let isolation = match Isolation::setup(manager, SLICE, MEMORY_HIGH, MEMORY_MAX) {
-        Ok(mut isolation) => {
-            if let Some(key) = key.filter(|key| valid_key(key)) {
-                key.clone_into(&mut isolation.key);
-            }
-            isolation
-        }
-        Err(error) => {
-            warn!(
-                error = format!("{error:#}"),
-                "tool commands run in River Pilot's own cgroup: an out-of-memory kill or memory pressure from one can stop or stall River Pilot"
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !cfg!(target_os = "linux") {
+            info!(
+                "tool commands run in River Pilot's own process tree: per-command memory isolation needs systemd on Linux"
             );
             return Ok(None);
         }
-    };
-    info!(
-        slice = %isolation.slice,
-        memory_max = isolation.memory_max,
-        owner = ?isolation.owner,
-        "tool commands run in their own systemd scopes"
-    );
-    Ok(Some(Arc::new(isolation)))
+        let isolation = match Isolation::setup(manager, SLICE, MEMORY_HIGH, MEMORY_MAX) {
+            Ok(mut isolation) => {
+                if let Some(key) = key.filter(|key| valid_key(key)) {
+                    key.clone_into(&mut isolation.key);
+                }
+                isolation
+            }
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "tool commands run in River Pilot's own cgroup: an out-of-memory kill or memory pressure from one can stop or stall River Pilot"
+                );
+                return Ok(None);
+            }
+        };
+        info!(
+            slice = %isolation.slice,
+            memory_max = isolation.memory_max,
+            owner = ?isolation.owner,
+            "tool commands run in their own systemd scopes"
+        );
+        Ok(Some(Arc::new(isolation)))
+    }
 }
 
 /// The runtime directory systemd makes for this user, `/run/user/<uid>`,
@@ -883,7 +930,42 @@ impl Isolation {
         self.command_with(program, &[]).await
     }
 
+    /// On macOS, tool commands inherit an address-space limit (`RLIMIT_AS`)
+    /// from a `pre_exec` hook, so one runaway build cannot exhaust the machine
+    /// or the daemon.
+    #[cfg(target_os = "macos")]
+    async fn command_with(
+        &self,
+        program: &OsStr,
+        _properties: &[&str],
+    ) -> Result<(Command, String)> {
+        use std::os::unix::process::CommandExt as _;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "tool machinery: the macOS tool command, restricted with RLIMIT_AS before it execs"
+        )]
+        let mut command = crate::environment::command(program).await?;
+        let limit = self.memory_max as nix::libc::rlim_t;
+        // SAFETY: the closure runs between fork and exec and calls only
+        // `setrlimit(2)`, which is async-signal-safe; `limit` is captured by
+        // value before the fork.
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                let limit = nix::libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                if nix::libc::setrlimit(nix::libc::RLIMIT_AS, &raw const limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok((command, String::new()))
+    }
+
     /// `command`, with the scope's unit given the systemd `properties` too.
+    #[cfg(not(target_os = "macos"))]
     async fn command_with(
         &self,
         program: &OsStr,
@@ -958,6 +1040,12 @@ impl Isolation {
     /// command left behind, such as a build server, keep the scope running
     /// and are left alone; the slice is stopped, and the record their
     /// watcher writes on leaving removed, once they are gone.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn oom_killed(&self, _unit: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub(crate) async fn oom_killed(&self, unit: &str) -> Result<bool> {
         let record = record_path(unit)?;
         let slice = self.command_slice(unit);
@@ -1134,6 +1222,9 @@ impl Isolation {
     /// daemon's slices, with another key, are never touched, nor one that
     /// still holds a process.
     fn sweep_command_slices(&self) -> Result<()> {
+        if self.slice.is_empty() {
+            return Ok(());
+        }
         let stem = self.slice.strip_suffix(".slice").unwrap_or(&self.slice);
         let prefix = format!("{stem}-{}", self.key);
         let listed = self.manager.systemctl_blocking([
@@ -1178,6 +1269,13 @@ impl Isolation {
         self.manager
             .systemctl_blocking(["stop", "--no-block"].into_iter().chain(empty))?;
         Ok(())
+    }
+
+    /// The memory limit a spawned child needs applied by the process layer
+    /// (Windows Job Objects). Linux applies its limit through systemd scopes
+    /// and macOS through `RLIMIT_AS` in `command_with`.
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
+        None
     }
 
     /// The line a tool result ends with when the kernel OOM-killed it.
@@ -1301,7 +1399,7 @@ impl ScopeGuard {
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed || self.unit.is_empty() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {

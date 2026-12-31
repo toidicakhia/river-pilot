@@ -90,6 +90,16 @@ impl GroupChild {
     /// kills: it is refused.
     #[track_caller]
     pub fn adopt(command: Command, leftovers: Leftovers) -> io::Result<Self> {
+        Self::adopt_with_memory_limit(command, leftovers, None)
+    }
+
+    /// `adopt`, applying a Job Object memory limit on Windows when given
+    /// (ignored on Unix, where harness isolation sets limits per command).
+    pub fn adopt_with_memory_limit(
+        command: Command,
+        leftovers: Leftovers,
+        _memory_limit: Option<u64>,
+    ) -> io::Result<Self> {
         let child = Self::spawn(command, leftovers)?;
         if let Some(group) = child.group {
             // SAFETY: `getpgid` only reads; `group` is the child's pid,
