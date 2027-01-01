@@ -941,6 +941,9 @@ export function ApprovalPanel({
         ...(choice === 'thread' && { for_thread: true as const }),
       })
       .catch((error: unknown) => {
+        // The decision model may have answered the same approval a moment
+        // before this click; the resolved item arrives by event.
+        if (error instanceof Error && /no longer pending/i.test(error.message)) return;
         setChoices((current) =>
           Object.fromEntries(Object.entries(current).filter(([id]) => id !== item.id)),
         );

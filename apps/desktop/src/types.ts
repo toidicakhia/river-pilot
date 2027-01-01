@@ -1705,6 +1705,8 @@ export interface Config {
   reviewEffort?: { effort: string };
   /** Host's Tab completion model, empty when unset. Older hosts omit settings they don't support. */
   nextMessage?: { model: string };
+  /** Decision model for routine approvals (`decision.toml`); absent on daemons that lack it. */
+  decision?: { model: string; approvals: boolean };
   layout: { mirror: boolean };
   editor: { fontSize: number; lineHeight: number };
   /** Absent on older daemons: keep 14 px chat text and do not send chat patches. */

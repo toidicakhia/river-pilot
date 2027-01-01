@@ -23,10 +23,11 @@ use crate::{
         Role,
     },
     responses::{
-        Authorizer, Completion, Endpoint, EventSink, ModelEntry, Request, RequestError,
-        ResponsesClient, RetryPolicy, Routing, SentResponse, SessionAuth, SharedBackoff, SseFrames,
-        StreamDiagnostics, StreamEvent, StreamPhase, Usage, affordable_output, format_http_error,
-        quota_error, read_http_error, retry_after, with_retries_with,
+        Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
+        PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
+        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamDiagnostics, StreamEvent,
+        StreamPhase, Usage, affordable_output, format_http_error, quota_error, read_http_error,
+        retry_after, with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -122,6 +123,31 @@ impl ChatClient {
 
     fn endpoint(&self) -> &Endpoint {
         self.authorizer.endpoint()
+    }
+
+    /// One tool-less, non-stored text completion. No retries, cache key or
+    /// event publication. Bound the wire stream even on a server that does
+    /// not honor the output-token cap.
+    pub async fn preview_text(
+        &self,
+        model: &str,
+        instructions: &str,
+        input: String,
+        effort: Option<&str>,
+    ) -> Result<Option<String>> {
+        let request = Request::preview(model, instructions, input, effort);
+        let mut body = body(&request, &self.dialect);
+        if let Some(object) = body.as_object_mut() {
+            // Nothing of a preview is kept or tied to a conversation.
+            object.remove("prompt_cache_key");
+            object.insert("max_tokens".to_owned(), json!(PREVIEW_OUTPUT_TOKENS));
+        }
+        let (sink, events) = tokio::sync::mpsc::channel(1);
+        drop(events);
+        let done = self
+            .stream_once(&body, &sink, Some(PREVIEW_STREAM_BYTES), None)
+            .await?;
+        Ok(done.preview_text())
     }
 
     /// The models `GET <base>/models` lists.
@@ -228,9 +254,18 @@ impl ChatClient {
         &self,
         body: &Value,
         sink: &EventSink,
+        mut byte_budget: Option<usize>,
         resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
-        let sent = self.send(body, resends).await?;
+        let sent = if byte_budget.is_some() {
+            self.authorizer
+                .send_once("chat/completions", |http| {
+                    self.completion_request(http, body)
+                })
+                .await?
+        } else {
+            self.send(body, resends).await?
+        };
         let (response, sent_at) = (sent.response, sent.sent_at);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
@@ -260,7 +295,7 @@ impl ChatClient {
                     chunk
                 }
             };
-            frames.push(&chunk);
+            frames.push_bounded(&chunk, &mut byte_budget)?;
             while let Some(frame) = frames.next_frame()? {
                 let data = frame
                     .lines()
@@ -340,7 +375,7 @@ impl ResponsesClient for ChatClient {
                     self.backoff.as_deref(),
                     self.provider_name.as_deref(),
                     &request.model,
-                    |_| self.stream_once(&body, &sink, Some(&resends)),
+                    |_| self.stream_once(&body, &sink, None, Some(&resends)),
                 )
                 .await;
                 let refused = match result.as_ref().map_err(|error| error.downcast_ref()) {

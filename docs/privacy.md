@@ -112,6 +112,33 @@ the inspector, and a release build's window has none. River Pilot logs only
 whether a suggestion came back, never its text, and turning suggestions off does not recall one request
 already sent. Requests through a ChatGPT sign-in count toward its usage.
 
+**Decision model** is off by default and sends nothing until a model is
+chosen in `decision.toml` (or **Settings → Agent → Model**) and approval
+decisions are turned on. Once both are set, each pending request that would
+otherwise ask you — a shell command, file edit or simulator app action the
+Permissions policy holds, in a running turn — sends one small request to that
+model under the chosen provider's key or sign-in. The request holds:
+
+- the request text the card would show: the tool name and its arguments, or
+  the simulator approval prompt, at most 12 KiB (a longer request stays with
+  you and is not sent);
+- the thread's title (at most 200 bytes) and workspace path (at most 1 KiB);
+- an excerpt of the latest non-empty message you typed, keeping its beginning
+  and end, at most 2 KiB;
+- the thread's effective instructions when they are at most 4 KiB (longer
+  instructions leave the request with you and are not sent).
+
+It sends nothing else: no other messages, tool output, attachments, other
+threads, file contents or credentials. The request carries no prompt cache
+key or conversation id, and a Responses or Interactions request keeps nothing
+(`store: false`). The model returns only a short allow/ask answer; a result is
+used only when the setting and model are still the same when it arrives. River
+Pilot keeps no prompt or response text: an allowed request records a local
+`decision_model` journal entry with its rule, tool and the model's reason (at
+most 240 characters, control characters removed), and failures go only to the
+daemon's debug log. No analytics event is sent for it. Turning approval
+decisions off stops future requests; a request already sent cannot be recalled.
+
 The window itself loads nothing from the internet and contacts no
 analytics host: its content security policy allows only the app's own
 files and its connection to the app.

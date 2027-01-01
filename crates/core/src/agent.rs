@@ -305,7 +305,7 @@ impl ApprovalState {
         thread_id: &str,
         item_id: &str,
         epochs: Epochs,
-        answer: oneshot::Sender<bool>,
+        answer: oneshot::Sender<ApprovalReply>,
         (reason, human_only, required_share_digest): (Option<ApprovalRule>, bool, Option<String>),
         turn_session: Option<Option<u64>>,
     ) -> u64 {
@@ -370,9 +370,32 @@ impl ApprovalState {
     }
 }
 
+/// How an approval waiter was answered: by the user, or by the decision model.
+#[derive(Clone, Debug, Default)]
+struct ApprovalReply {
+    allow: bool,
+    /// The decision model answered `allow`; the resolved item and journal say so.
+    by_decision: bool,
+    /// The decision model's short reason, kept for the local journal only.
+    reason: Option<String>,
+    /// The tool the approval named, kept for the local journal only.
+    tool: Option<String>,
+    /// The approval rule the request held, kept for the local journal only.
+    rule: Option<ApprovalRule>,
+}
+
+impl ApprovalReply {
+    fn user(allow: bool) -> Self {
+        Self {
+            allow,
+            ..Self::default()
+        }
+    }
+}
+
 /// An approval the user has not answered.
 struct PendingApproval {
-    answer: oneshot::Sender<bool>,
+    answer: oneshot::Sender<ApprovalReply>,
     thread: String,
     reason: Option<ApprovalRule>,
     /// Set while the user is allowing it for the rest of its thread and the
@@ -2520,7 +2543,7 @@ impl Agent {
         let pending = take_pending(&mut self.approvals.lock().pending, None, id)?;
         pending
             .answer
-            .send(allow)
+            .send(ApprovalReply::user(allow))
             .map_err(|_| anyhow::anyhow!("This request is no longer pending"))
     }
 
@@ -2529,7 +2552,57 @@ impl Agent {
         let pending = take_pending(&mut self.approvals.lock().pending, Some(thread_id), id)?;
         pending
             .answer
-            .send(allow)
+            .send(ApprovalReply::user(allow))
+            .map_err(|_| anyhow::anyhow!("This request is no longer pending"))
+    }
+
+    /// Answers pending approval `id` with the decision model's `allow`. Only
+    /// the exact pending waiter (thread, generation, no claim) that is
+    /// in-turn, not human-only and holds a grantable rule may be answered;
+    /// anything else leaves the request to the user. No thread-wide grant is
+    /// saved and the approval rule is never changed.
+    pub(crate) fn approve_by_decision(
+        &self,
+        thread_id: &str,
+        id: &str,
+        generation: u64,
+        reason: &str,
+        tool: Option<&str>,
+    ) -> Result<()> {
+        if self.shutting_down() {
+            bail!("This request is no longer pending");
+        }
+        let mut approvals = self.approvals.lock();
+        let eligible = approvals.pending.get(id).is_some_and(|pending| {
+            pending.thread == thread_id
+                && pending.generation == generation
+                && pending.claim.is_none()
+                && !pending.external
+                && !pending.human_only
+                && pending.required_share_digest.is_none()
+                && !pending.answer.is_closed()
+                && pending.reason.is_some_and(|rule| rule.grantable())
+                && !pending
+                    .session
+                    .is_some_and(|session| self.is_session_fenced(thread_id, session))
+        });
+        if !eligible {
+            bail!("This request is no longer pending");
+        }
+        let pending = approvals
+            .pending
+            .remove(id)
+            .context("This request is no longer pending")?;
+        let rule = pending.reason;
+        pending
+            .answer
+            .send(ApprovalReply {
+                allow: true,
+                by_decision: true,
+                reason: Some(reason.to_owned()),
+                tool: tool.map(str::to_owned),
+                rule,
+            })
             .map_err(|_| anyhow::anyhow!("This request is no longer pending"))
     }
 
@@ -2598,7 +2671,7 @@ impl Agent {
                 }
                 Some(waiting) => {
                     if let Some(pending) = approvals.pending.remove(id) {
-                        let _ = pending.answer.send(waiting && held);
+                        let _ = pending.answer.send(ApprovalReply::user(waiting && held));
                     }
                 }
                 None => {}
@@ -2678,7 +2751,7 @@ impl Agent {
             .collect();
         for id in ids {
             if let Some(pending) = approvals.pending.remove(&id) {
-                let _ = pending.answer.send(allow);
+                let _ = pending.answer.send(ApprovalReply::user(allow));
             }
         }
         on_locked(&mut approvals);
@@ -2878,7 +2951,7 @@ impl Agent {
         thread_id: &str,
         item_id: &str,
         initial_epochs: Epochs,
-        answer: oneshot::Sender<bool>,
+        answer: oneshot::Sender<ApprovalReply>,
         policy: (Option<ApprovalRule>, bool, Option<String>),
         turn: Option<(u64, Option<u64>)>,
     ) -> Option<u64> {
@@ -2959,6 +3032,7 @@ impl Agent {
                 let _ = release.await;
             }
         }
+        let share_digest_required = required_share_digest.is_some();
         let (answer, receive) = oneshot::channel();
         let Some(generation) = self.try_register_approval(
             thread_id,
@@ -2992,6 +3066,20 @@ impl Agent {
         }
         #[cfg(test)]
         gate_hook::run(thread_id, "approval-before-record");
+        // The decision model only sees an in-turn, grantable approval with
+        // the user still in the loop: never an outside-turn or external-team
+        // request, a human-only confirmation, or a share with a required
+        // digest. The card is recorded before the background decision starts.
+        let decision_eligible = !external_workflow
+            && !human_only
+            && !share_digest_required
+            && turn_epoch.is_some()
+            && reason.is_some_and(|rule| rule.grantable());
+        let decision_text = if decision_eligible {
+            Some(text.clone())
+        } else {
+            None
+        };
         // Check grants and persist under one store lock hold AFTER registering
         // in `self.approvals`, so a grant saved after registration finds this
         // waiter while an earlier grant or Stop/Kill is never missed.
@@ -2999,18 +3087,40 @@ impl Agent {
             let wait = guard.wait.as_ref().expect("approval guard is armed");
             self.record_or_grant_approval(wait, text, reason)
         };
-        let allow = match start {
+        let reply = match start {
             ApprovalStart::Recorded => {
                 guard.recorded = true;
-                receive.await.unwrap_or(false)
+                if let (Some(rule), Some(decision_text)) = (reason, decision_text) {
+                    let item_id = guard
+                        .wait
+                        .as_ref()
+                        .expect("approval guard is armed")
+                        .item_id
+                        .clone();
+                    crate::decision::spawn_approval_review(
+                        core,
+                        crate::decision::ApprovalReview {
+                            thread_id: thread_id.to_owned(),
+                            item_id,
+                            generation,
+                            rule,
+                            tool: crate::decision::approval_tool_name(Some(rule), &decision_text),
+                            text: decision_text,
+                        },
+                    );
+                }
+                receive.await.unwrap_or_else(|_| ApprovalReply::user(false))
             }
-            ApprovalStart::Granted => true,
-            ApprovalStart::AlreadyAnswered => receive.await.unwrap_or(false),
-            ApprovalStart::Unavailable => false,
+            ApprovalStart::Granted => ApprovalReply::user(true),
+            ApprovalStart::AlreadyAnswered => {
+                receive.await.unwrap_or_else(|_| ApprovalReply::user(false))
+            }
+            ApprovalStart::Unavailable => ApprovalReply::user(false),
         };
+        let allow = reply.allow;
         let recorded = guard.recorded;
         if let Some(wait) = guard.take_for_finish() {
-            finish_approval(wait, allow, recorded);
+            finish_approval(wait, reply, recorded);
         }
         allow
     }
@@ -3210,7 +3320,7 @@ impl Agent {
             .collect();
         for id in ids {
             if let Some(pending) = approvals.pending.remove(&id) {
-                let _ = pending.answer.send(allow);
+                let _ = pending.answer.send(ApprovalReply::user(allow));
             }
         }
     }
@@ -7418,7 +7528,7 @@ impl Drop for ApprovalGuard {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 runtime.spawn(async move {
                     if let Some(wait) = task.wait.take() {
-                        finish_approval(wait, false, task.recorded);
+                        finish_approval(wait, ApprovalReply::user(false), task.recorded);
                     }
                 });
             }));
@@ -7483,10 +7593,12 @@ fn approval_item(
     }
 }
 
-fn finish_approval(wait: ApprovalWait, allow: bool, recorded_item: bool) {
+fn finish_approval(wait: ApprovalWait, reply: ApprovalReply, recorded_item: bool) {
     let core = &wait.core;
     let thread_id = &wait.thread_id;
     let agent = &core.state.agent;
+    let allow = reply.allow;
+    let by_decision = reply.by_decision && allow;
     #[cfg(test)]
     gate_hook::run(thread_id, "approval-before-finish");
     if !recorded_item {
@@ -7512,7 +7624,16 @@ fn finish_approval(wait: ApprovalWait, allow: bool, recorded_item: bool) {
                 item: approval_item(
                     thread_id,
                     wait.item_id.clone(),
-                    if allow { "Approved" } else { "Declined" }.to_owned(),
+                    if allow {
+                        if by_decision {
+                            "Approved by decision model"
+                        } else {
+                            "Approved"
+                        }
+                    } else {
+                        "Declined"
+                    }
+                    .to_owned(),
                     ItemState::Resolved,
                     None,
                 )
@@ -7589,6 +7710,33 @@ fn finish_approval(wait: ApprovalWait, allow: bool, recorded_item: bool) {
                             Ok(None)
                         }
                     })?;
+                    if write_item && by_decision {
+                        let reason = reply
+                            .reason
+                            .as_deref()
+                            .map(crate::credentials::scrub)
+                            .unwrap_or_default();
+                        let rule = reply.rule.map(|rule| {
+                            serde_json::to_value(rule).unwrap_or(serde_json::Value::Null)
+                        });
+                        let data = json!({
+                            "rule": rule,
+                            "tool": reply.tool.as_deref(),
+                            "reason": reason,
+                        });
+                        let message = match reply.tool.as_deref() {
+                            Some(tool) => format!("Decision model allowed {tool}"),
+                            None => "Decision model allowed a routine approval".to_owned(),
+                        };
+                        if let Err(error) = store.journal(
+                            thread_id,
+                            "decision_model",
+                            &crate::credentials::scrub(&message),
+                            data,
+                        ) {
+                            debug!(%thread_id, "could not journal decision model approval: {error}");
+                        }
+                    }
                     if write_item && let Some(mut item_prepared) = item_prepared.take() {
                         store.set_item_seq(&mut item_prepared.value["item"])?;
                         let _ = core.emit("river-pilot-event", &item_prepared.value);

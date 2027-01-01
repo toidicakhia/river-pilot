@@ -218,6 +218,55 @@ fn the_next_message_model_lives_in_its_own_file_and_is_off_by_default() {
 }
 
 #[test]
+fn the_decision_model_lives_in_its_own_file_and_is_off_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let setting = dir.path().join("decision.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+    // Off by default: no file, no model, approvals off.
+    let config = load(&path).unwrap();
+    assert_eq!(config.decision.model, "");
+    assert!(!config.decision.approvals);
+    assert!(!setting.exists());
+    assert_eq!(Config::closed().decision.model, "");
+    assert!(!Config::closed().decision.approvals);
+    assert!(!Config::fail_closed().decision.approvals);
+
+    let config = patch_file(
+        &path,
+        json!({"decision": {"model": "ollama/qwen3:8b", "approvals": true}}),
+    )
+    .unwrap();
+    assert_eq!(config.decision.model, "ollama/qwen3:8b");
+    assert!(config.decision.approvals);
+    assert_eq!(
+        fs_err::read_to_string(&path).unwrap(),
+        "defaultModel = \"gpt-5.5\"\n"
+    );
+    toml::from_str::<Config>(&fs_err::read_to_string(&path).unwrap()).unwrap();
+    let saved = fs_err::read_to_string(&setting).unwrap();
+    assert!(saved.contains("model = \"ollama/qwen3:8b\""), "{saved}");
+    assert!(saved.contains("approvals = true"), "{saved}");
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.decision.model, "ollama/qwen3:8b");
+    assert!(loaded.decision.approvals);
+
+    // A partial patch keeps the other field.
+    let loaded = patch_file(&path, json!({"decision": {"approvals": false}})).unwrap();
+    assert_eq!(loaded.decision.model, "ollama/qwen3:8b");
+    assert!(!loaded.decision.approvals);
+
+    let error = format!(
+        "{:#}",
+        patch_file(&path, json!({"decision": {"unknown": true}})).unwrap_err()
+    );
+    assert!(error.contains("unknown"), "{error}");
+    fs_err::write(&setting, "model = 3\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("decision.toml"), "{error}");
+}
+
+#[test]
 fn reviewer_effort_lives_in_its_own_file_so_config_toml_stays_rollback_readable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

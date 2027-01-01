@@ -1,5 +1,6 @@
 use super::*;
 use crate::{model::Workspace, store::Store};
+use river_pilot_harness::SessionAuth;
 use serde_json::Value;
 use tempfile::TempDir;
 

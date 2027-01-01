@@ -2,18 +2,38 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { claimEscape } from './hooks';
 import { imeKey } from './keys';
 import { fold, searchTerms } from './settingsSearch';
-import type { ModelList } from './types';
+import type { ModelList, ModelOption } from './types';
+
+const completionInclude = (model: ModelOption) =>
+  Boolean(model.nextMessage || model.nextMessageCompatible);
+const completionRecommended = (model: ModelOption) => Boolean(model.nextMessage);
 
 export function CompletionModelPicker({
   catalog,
   labels,
   value,
   choose,
+  title = 'Tab completion model',
+  dataSearch = 'nextMessage.model',
+  describedBy = 'tab-completion-model-help',
+  emptyLabel = 'Choose a model',
+  searchLabel = 'Search completion models',
+  listLabel = 'Completion models',
+  include = completionInclude,
+  recommended = completionRecommended,
 }: {
   catalog: ModelList | null | undefined;
   labels: ReadonlyMap<string, string>;
   value: string;
   choose(id: string): void;
+  title?: string;
+  dataSearch?: string;
+  describedBy?: string;
+  emptyLabel?: string;
+  searchLabel?: string;
+  listLabel?: string;
+  include?: (model: ModelOption) => boolean;
+  recommended?: (model: ModelOption) => boolean;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -26,15 +46,15 @@ export function CompletionModelPicker({
     const failed = new Set(catalog?.errors.map((error) => error.endpoint));
     const offered = new Map<string, boolean>();
     for (const model of catalog?.models ?? []) {
-      if (!model.nextMessage && !model.nextMessageCompatible) continue;
+      if (!include(model)) continue;
       if (model.endpoint && failed.has(model.endpoint)) continue;
-      offered.set(model.id, !!model.nextMessage);
+      offered.set(model.id, recommended(model));
     }
     const models = [...offered]
       .map(([id, fast]) => ({ id, label: labels.get(id) ?? id, fast }))
       .sort((a, b) => Number(b.fast) - Number(a.fast) || a.label.localeCompare(b.label));
-    return [{ id: '', label: 'Choose a model', fast: false }, ...models];
-  }, [catalog, labels]);
+    return [{ id: '', label: emptyLabel, fast: false }, ...models];
+  }, [catalog, labels, include, recommended, emptyLabel]);
   const selected = choices.find((item) => item.id === value);
   const terms = searchTerms(query ?? '');
   const matches = terms.length
@@ -81,14 +101,14 @@ export function CompletionModelPicker({
   return (
     <div className="settings-row completion-model">
       <label htmlFor={id}>
-        <span>Tab completion model</span>
+        <span>{title}</span>
       </label>
       <button
         id={id}
         ref={trigger}
         type="button"
-        data-search="nextMessage.model"
-        aria-describedby="tab-completion-model-help"
+        data-search={dataSearch}
+        aria-describedby={describedBy}
         aria-haspopup="listbox"
         aria-expanded={open}
         value={value}
@@ -113,7 +133,7 @@ export function CompletionModelPicker({
             autoFocus
             type="search"
             role="combobox"
-            aria-label="Search completion models"
+            aria-label={searchLabel}
             placeholder="Search by model or provider…"
             aria-autocomplete="list"
             aria-expanded="true"
@@ -148,7 +168,7 @@ export function CompletionModelPicker({
           <div
             role="listbox"
             id={`${id}-list`}
-            aria-label="Completion models"
+            aria-label={listLabel}
             onMouseDown={(event) => event.preventDefault()}
           >
             {matches.map((item) => (

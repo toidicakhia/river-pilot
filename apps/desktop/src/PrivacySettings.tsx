@@ -149,6 +149,13 @@ export function PrivacySettings({
           <dd>
             When memory learns from conversations, it sends them to the memory thread’s model.
           </dd>
+          <dt>{link('Decision model', { page: 'agent', group: 'Model' })}</dt>
+          <dd>
+            When the decision model is on and allowed to approve routine requests, each pending
+            approval sends the chosen model the request text, the thread’s title and workspace, an
+            excerpt of your latest message and the thread instructions; it answers allow or asks
+            you. Nothing is sent while it is off or unset.
+          </dd>
           <dt>{link('Hosts', { page: 'hosts' })}</dt>
           <dd>Threads on your other hosts are copied between them, over SSH.</dd>
           <dt>{link('Phones', { page: 'phones' })}</dt>
