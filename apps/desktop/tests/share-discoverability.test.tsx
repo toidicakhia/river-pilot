@@ -241,6 +241,7 @@ function Harness({
                 split={false}
                 needs={0}
                 select={() => {}}
+                openInWindow={() => {}}
                 openSettings={() => {}}
                 refreshThread={() => {}}
                 refreshAll={() => {}}

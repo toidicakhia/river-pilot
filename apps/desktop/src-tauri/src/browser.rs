@@ -1,5 +1,5 @@
 //! Web pages in the workspace pane. Each browser tab's page is a borderless
-//! window of its own, a child of the main window laid over the place the
+//! window of its own, a child of the app window that shows the tab, laid over the place the
 //! window gives it in the pane, so it moves with the window and stays above
 //! it. A page is anyone's code, so it gets none of the window's commands (no
 //! capability names its window, or a remote origin, and `app.rs` refuses every
@@ -17,7 +17,10 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use parking_lot::Mutex;
@@ -31,8 +34,9 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent, PageLoadPayload, PermissionResponse},
 };
 
-const WINDOW: &str = "main";
 const PAGE_EVENT: &str = "river-pilot-browser-page";
+/// What the label of every page starts with.
+const PAGE: &str = "browser-";
 /// The pages' own cookie and storage jar, apart from the window's (macOS 14 and later).
 #[cfg(test)]
 const DATA_STORE: [u8; 16] = *b"river-pilot-web\0";
@@ -117,6 +121,39 @@ struct Page {
     requested_url: Option<PendingUrl>,
 }
 
+/// Every app window's browser tabs. Two windows may show the same thread, and so
+/// the same tabs: each has a page of its own for one.
+#[derive(Default)]
+pub struct AllPages {
+    windows: crate::windows::PerWindow<Pages>,
+    data_dir: Mutex<Option<PathBuf>>,
+    instance_id: Mutex<Option<String>>,
+}
+
+impl AllPages {
+    /// Configures isolated browser storage for the windows' tabs (`Pages::configure`).
+    pub fn configure(&self, data_dir: Option<PathBuf>, instance_id: Option<String>) {
+        *self.data_dir.lock() = data_dir;
+        *self.instance_id.lock() = instance_id;
+    }
+
+    fn of(&self, window: &str) -> Arc<Pages> {
+        self.windows.of(window, || {
+            let pages = Pages::default();
+            pages.configure(
+                self.data_dir.lock().clone(),
+                self.instance_id.lock().clone(),
+            );
+            pages
+        })
+    }
+}
+
+/// The browser tabs of the app window labelled `window`.
+fn pages_of(app: &AppHandle, window: &str) -> Arc<Pages> {
+    app.state::<AllPages>().of(window)
+}
+
 /// What the window last asked of each browser tab. The window numbers what it asks (`turn`),
 /// so asks that arrive out of order settle on the last one made. A closed tab's entry stays,
 /// so a show heard late does not reopen its page; one asked after the close does, as when
@@ -138,7 +175,7 @@ pub struct Pages {
     /// Renamed side-by-side instance ID used to derive an isolated macOS
     /// `WKWebsiteDataStore` identifier for browser tabs.
     instance_id: Mutex<Option<String>>,
-    /// Whether the main window is currently hidden (for example via Close `×`).
+    /// Whether the app window is currently hidden (for example via Close `×`).
     /// While true, browser tab pages are kept hidden so no remote page floats
     /// without the app window.
     main_hidden: AtomicBool,
@@ -297,47 +334,50 @@ trait PageOps {
     async fn go(&self, id: &str, steps: i32) -> Result<bool, String>;
 }
 
-struct TauriPageOps<'a>(&'a AppHandle);
+/// The pages of the app window labelled `.1`.
+struct TauriPageOps<'a>(&'a AppHandle, &'a str);
 
 impl PageOps for TauriPageOps<'_> {
     fn has_page(&self, id: &str) -> Result<bool, String> {
-        Ok(tab(self.0, id)?.is_some())
+        Ok(tab(self.0, self.1, id)?.is_some())
     }
 
     async fn create(&self, id: &str, url: Url) -> Result<(), String> {
-        let _ = make(self.0, id, url).await?;
+        let _ = make(self.0, self.1, id, url).await?;
         Ok(())
     }
 
     fn place_and_show(&self, id: &str, frame: Frame) -> Result<(), String> {
-        let Some(page) = tab(self.0, id)? else {
+        let Some(page) = tab(self.0, self.1, id)? else {
             return Err("that browser tab has no page".to_owned());
         };
-        place(self.0, &page, frame)?;
-        show(self.0, &page)
+        place(self.0, self.1, &page, frame)?;
+        show(self.0, self.1, &page)
     }
 
     fn hide(&self, id: &str) -> Result<(), String> {
-        let Some(page) = tab(self.0, id)? else {
+        let Some(page) = tab(self.0, self.1, id)? else {
             return Ok(());
         };
         page.hide().map_err(|error| error.to_string())
     }
 
     fn destroy(&self, id: &str) -> Result<(), String> {
-        let Some(page) = tab(self.0, id)? else {
+        let Some(page) = tab(self.0, self.1, id)? else {
             return Ok(());
         };
         page.destroy().map_err(|error| error.to_string())
     }
 
     fn navigate(&self, id: &str, url: Url) -> Result<(), String> {
-        let webview = tab(self.0, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
+        let webview =
+            tab(self.0, self.1, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
         webview.navigate(url).map_err(|error| error.to_string())
     }
 
     async fn reload(&self, id: &str, fallback: Option<Url>) -> Result<(), String> {
-        let webview = tab(self.0, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
+        let webview =
+            tab(self.0, self.1, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
         // When an initial provisional load fails, WKWebView.URL stays nil and
         // `reload()` is a no-op; retry the last requested address instead.
         if current_url(&webview).await.is_none()
@@ -349,7 +389,8 @@ impl PageOps for TauriPageOps<'_> {
     }
 
     async fn go(&self, id: &str, steps: i32) -> Result<bool, String> {
-        let webview = tab(self.0, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
+        let webview =
+            tab(self.0, self.1, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
         #[cfg(target_os = "macos")]
         {
             Ok(macos::step(&webview, steps).await)
@@ -369,10 +410,9 @@ impl PageOps for TauriPageOps<'_> {
 /// authoritative requested URL if it is wanted on screen and has no page yet.
 /// Every ask ends here, in turn, so the page is left as the last ask has it
 /// however long a page took to make.
-async fn settle(app: &AppHandle, id: &str) -> Result<(), String> {
-    let pages = app.state::<Pages>();
+async fn settle(app: &AppHandle, window: &str, pages: &Pages, id: &str) -> Result<(), String> {
     let _settling = pages.settling.lock().await;
-    settle_locked(&TauriPageOps(app), &pages, id).await
+    settle_locked(&TauriPageOps(app, window), pages, id).await
 }
 
 /// Inner `settle` called with `pages.settling` already held.
@@ -474,8 +514,9 @@ async fn step_locked(
     }
 }
 
-/// The webview label of tab `id`. The id is the window's, so it is held to what a label allows.
-fn label(id: &str) -> Result<String, String> {
+/// The webview label of tab `id` in the app window labelled `window`: `browser-<id>` in the
+/// first, and `browser-<window>:<id>` in any other, which `owner` reads back. The id is the window's, so it is held to what a label allows.
+fn label(window: &str, id: &str) -> Result<String, String> {
     if id.is_empty()
         || id.len() > 64
         || !id
@@ -484,7 +525,11 @@ fn label(id: &str) -> Result<String, String> {
     {
         return Err(format!("{id:?} is not a browser tab id"));
     }
-    Ok(format!("browser-{id}"))
+    Ok(if window == crate::windows::MAIN {
+        format!("{PAGE}{id}")
+    } else {
+        format!("{PAGE}{window}:{id}")
+    })
 }
 
 /// A page a tab may load: `http` or `https`, or the blank page.
@@ -506,46 +551,46 @@ fn allowed(url: &Url) -> bool {
 
 /// Whether the window labelled `label` is a browser tab's page.
 pub fn is_page(label: &str) -> bool {
-    label.starts_with("browser-")
+    label.starts_with(PAGE)
 }
 
-/// Keeps browser tab page windows aligned with main-window visibility.
+/// The app window that `label` is, or whose browser tab's page it is.
+pub fn owner(label: &str) -> &str {
+    match label.strip_prefix(PAGE) {
+        Some(tab) => tab
+            .split_once(':')
+            .map_or(crate::windows::MAIN, |(window, _)| window),
+        None => label,
+    }
+}
+
+/// Keeps browser tab page windows aligned with the visibility of their app
+/// window, the one labelled `window`.
 ///
-/// When the main window hides (for example on Close `×`), every browser page
-/// window is hidden immediately so no remote web page remains on screen
-/// without the app chrome. When the main window is shown again, any tab still
+/// When that window hides (for example on Close `×`), every browser page
+/// window over it is hidden immediately so no remote web page remains on
+/// screen without the app chrome. When it is shown again, any tab still
 /// wanted on screen is placed and re-shown.
-pub fn set_main_hidden(app: &AppHandle, hidden: bool) {
-    let Some(pages) = app.try_state::<Pages>() else {
+pub fn set_hidden(app: &AppHandle, window: &str, hidden: bool) {
+    if app.try_state::<AllPages>().is_none() {
         return;
-    };
+    }
+    let pages = pages_of(app, window);
     let changed = pages.main_hidden.swap(hidden, Ordering::AcqRel) != hidden;
     if hidden {
-        for (window_label, page) in app.webview_windows() {
-            if is_page(&window_label)
-                && let Err(error) = page.hide()
-            {
-                tracing::error!(%error, label = %window_label, "hiding browser page window");
-            }
-        }
+        hide_pages(app, window);
     }
     if !changed && !hidden {
         return;
     }
     let app = app.clone();
+    let window = window.to_owned();
     tauri::async_runtime::spawn(async move {
-        let pages = app.state::<Pages>();
         let _settling = pages.settling.lock().await;
         if pages.main_hidden.load(Ordering::Acquire) {
-            for (window_label, page) in app.webview_windows() {
-                if is_page(&window_label)
-                    && let Err(error) = page.hide()
-                {
-                    tracing::error!(%error, label = %window_label, "hiding browser page window");
-                }
-            }
+            hide_pages(&app, &window);
         } else {
-            let ops = TauriPageOps(&app);
+            let ops = TauriPageOps(&app, &window);
             for id in pages.tabs_to_restore() {
                 if pages.main_hidden.load(Ordering::Acquire) {
                     break;
@@ -558,24 +603,55 @@ pub fn set_main_hidden(app: &AppHandle, hidden: bool) {
     });
 }
 
-fn tab(app: &AppHandle, id: &str) -> Result<Option<WebviewWindow>, String> {
-    Ok(app.get_webview_window(&label(id)?))
+/// The browser pages over the app window labelled `window`.
+fn pages_over(app: &AppHandle, window: &str) -> Vec<WebviewWindow> {
+    app.webview_windows()
+        .into_iter()
+        .filter(|(label, _)| is_page(label) && owner(label) == window)
+        .map(|(_, page)| page)
+        .collect()
 }
 
-fn main(app: &AppHandle) -> Result<WebviewWindow, String> {
-    app.get_webview_window(WINDOW)
+fn hide_pages(app: &AppHandle, window: &str) {
+    for page in pages_over(app, window) {
+        if let Err(error) = page.hide() {
+            tracing::error!(%error, label = page.label(), "hiding browser page window");
+        }
+    }
+}
+
+/// Closes every browser page of the app window labelled `window`, which ends.
+/// A page still being made finds its window gone, or ends with it.
+pub fn forget_window(app: &AppHandle, window: &str) {
+    if let Some(all) = app.try_state::<AllPages>() {
+        all.windows.remove(window);
+    }
+    for page in pages_over(app, window) {
+        if let Err(error) = page.destroy() {
+            tracing::error!(%error, label = page.label(), "closing browser page window");
+        }
+    }
+}
+
+fn tab(app: &AppHandle, window: &str, id: &str) -> Result<Option<WebviewWindow>, String> {
+    Ok(app.get_webview_window(&label(window, id)?))
+}
+
+/// The app window labelled `window`, which its tabs' pages lie over.
+fn parent(app: &AppHandle, window: &str) -> Result<WebviewWindow, String> {
+    app.get_webview_window(window)
         .ok_or_else(|| "the window is closed".to_owned())
 }
 
-fn tell(app: &AppHandle, change: PageChange) {
-    if let Err(error) = app.emit_to(WINDOW, PAGE_EVENT, change) {
+fn tell(app: &AppHandle, window: &str, change: PageChange) {
+    if let Err(error) = app.emit_to(window, PAGE_EVENT, change) {
         tracing::error!(%error, "telling the window about a browser tab's page");
     }
 }
 
 /// Lays `page` over `frame` of the main window.
-fn place(app: &AppHandle, page: &WebviewWindow, frame: Frame) -> Result<(), String> {
-    let main = main(app)?;
+fn place(app: &AppHandle, window: &str, page: &WebviewWindow, frame: Frame) -> Result<(), String> {
+    let main = parent(app, window)?;
     let scale = main.scale_factor().map_err(|error| error.to_string())?;
     let origin = main.inner_position().map_err(|error| error.to_string())?;
     let physical = |length: f64| (length * scale).round();
@@ -595,11 +671,13 @@ fn place(app: &AppHandle, page: &WebviewWindow, frame: Frame) -> Result<(), Stri
 /// Puts `page` on screen above the main window. A window taken off screen stops being its
 /// parent's child on macOS, so showing it makes it one again; that also brings it forward
 /// without taking the keyboard.
-fn show(app: &AppHandle, page: &WebviewWindow) -> Result<(), String> {
+fn show(app: &AppHandle, window: &str, page: &WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         use objc2::{msg_send, runtime::AnyObject};
-        let parent = main(app)?.ns_window().map_err(|error| error.to_string())? as usize;
+        let parent = parent(app, window)?
+            .ns_window()
+            .map_err(|error| error.to_string())? as usize;
         let child = page.ns_window().map_err(|error| error.to_string())? as usize;
         page.run_on_main_thread(move || {
             // SAFETY: both are live NSWindows of this app, used on the main thread; 1 is
@@ -614,7 +692,7 @@ fn show(app: &AppHandle, page: &WebviewWindow) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = app;
+        let _ = (app, window);
         page.show().map_err(|error| error.to_string())
     }
 }
@@ -667,16 +745,18 @@ async fn steps_of(page: &WebviewWindow) -> Option<Steps> {
 #[tauri::command]
 pub async fn browser_show(
     app: AppHandle,
+    window: WebviewWindow,
     id: String,
     turn: u64,
     url: String,
     frame: Frame,
 ) -> Result<Option<Seen>, String> {
-    let pages = app.state::<Pages>();
-    show_with(&TauriPageOps(&app), &pages, &id, turn, &url, frame).await?;
+    let window = window.label();
+    let pages = pages_of(&app, window);
+    show_with(&TauriPageOps(&app, window), &pages, &id, turn, &url, frame).await?;
     // The page may have gone elsewhere while its tab was out of the window, where no one
     // heard: the window is told where the page is now.
-    let seen = match tab(&app, &id)? {
+    let seen = match tab(&app, window, &id)? {
         Some(page) => match current_url(&page).await {
             Some(url) => {
                 let steps = steps_of(&page).await;
@@ -694,18 +774,20 @@ pub async fn browser_show(
 }
 
 /// Makes tab `id`'s page at `url`, off screen.
-async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, String> {
+async fn make(app: &AppHandle, window: &str, id: &str, url: Url) -> Result<WebviewWindow, String> {
     let id = id.to_owned();
     let events = app.clone();
     let titles = app.clone();
     let opener = app.clone();
     let page_id = id.clone();
     let title_id = id.clone();
-    let tab_label = label(&id)?;
+    let tab_label = label(window, &id)?;
     let opened_label = tab_label.clone();
     let opened_id = id.clone();
-    let parent = main(app)?;
-    let pages = app.state::<Pages>();
+    let parent = parent(app, window)?;
+    let pages = pages_of(app, window);
+    let (opened_pages, loaded_pages, titled_pages) = (pages.clone(), pages.clone(), pages.clone());
+    let (loaded_in, titled_in) = (window.to_owned(), window.to_owned());
     pages.remember_url(&id, url.clone());
     let store_id = pages.data_store_identifier();
     let data_dir = pages.data_directory();
@@ -732,9 +814,7 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
             if allowed(&url)
                 && let Some(page) = opener.get_webview_window(&opened_label)
             {
-                opener
-                    .state::<Pages>()
-                    .remember_url(&opened_id, url.clone());
+                opened_pages.remember_url(&opened_id, url.clone());
                 if let Err(error) = page.navigate(url) {
                     tracing::error!(%error, "opening a browser tab's link in the tab");
                 }
@@ -742,11 +822,10 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
             NewWindowResponse::Deny
         })
         .on_page_load(move |_page, payload| {
-            events
-                .state::<Pages>()
-                .remember_url(&page_id, payload.url().clone());
+            loaded_pages.remember_url(&page_id, payload.url().clone());
             tell(
                 &events,
+                &loaded_in,
                 PageChange {
                     id: page_id.clone(),
                     url: Some(payload.url().to_string()),
@@ -757,13 +836,13 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
             );
         })
         .on_document_title_changed(move |_page, title| {
-            titles
-                .state::<Pages>()
+            titled_pages
                 .titles
                 .lock()
                 .insert(title_id.clone(), title.clone());
             tell(
                 &titles,
+                &titled_in,
                 PageChange {
                     id: title_id.clone(),
                     url: None,
@@ -785,9 +864,11 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
     #[cfg(target_os = "macos")]
     {
         let app = app.clone();
+        let window = window.to_owned();
         let followed = macos::follow_history(&page, move |steps| {
             tell(
                 &app,
+                &window,
                 PageChange {
                     id: id.clone(),
                     url: None,
@@ -829,8 +910,12 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
 /// show in the page's place while a menu or dialog of its own lies over the pane. `None` where
 /// there is no page, or no way to picture one.
 #[tauri::command]
-pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<String>, String> {
-    let Some(page) = tab(&app, &id)? else {
+pub async fn browser_snapshot(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+) -> Result<Option<String>, String> {
+    let Some(page) = tab(&app, window.label(), &id)? else {
         return Ok(None);
     };
     #[cfg(target_os = "macos")]
@@ -1159,34 +1244,56 @@ mod macos {
 
 /// Takes tab `id`'s page off the window; the page stays loaded.
 #[tauri::command]
-pub async fn browser_hide(app: AppHandle, id: String, turn: u64) -> Result<(), String> {
-    app.state::<Pages>().want(&id, turn, Wanted::Hidden);
-    settle(&app, &id).await
+pub async fn browser_hide(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    turn: u64,
+) -> Result<(), String> {
+    let pages = pages_of(&app, window.label());
+    pages.want(&id, turn, Wanted::Hidden);
+    settle(&app, window.label(), &pages, &id).await
 }
 
 /// Sends tab `id` to `url`.
 #[tauri::command]
-pub async fn browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
+pub async fn browser_navigate(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    url: String,
+) -> Result<(), String> {
     let url = page(&url)?;
-    let pages = app.state::<Pages>();
+    let pages = pages_of(&app, window.label());
     let _settling = pages.settling.lock().await;
-    navigate_locked(&TauriPageOps(&app), &pages, &id, url).await
+    navigate_locked(&TauriPageOps(&app, window.label()), &pages, &id, url).await
 }
 
 /// Moves tab `id` through its history: back for a negative `steps`, forward for a positive, and
 /// a reload for none. Answers whether there was a page to go to.
 #[tauri::command]
-pub async fn browser_step(app: AppHandle, id: String, steps: i32) -> Result<bool, String> {
-    let pages = app.state::<Pages>();
+pub async fn browser_step(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    steps: i32,
+) -> Result<bool, String> {
+    let pages = pages_of(&app, window.label());
     let _settling = pages.settling.lock().await;
-    step_locked(&TauriPageOps(&app), &pages, &id, steps).await
+    step_locked(&TauriPageOps(&app, window.label()), &pages, &id, steps).await
 }
 
 /// Closes tab `id`'s page. A page still being made is closed as soon as it is.
 #[tauri::command]
-pub async fn browser_close(app: AppHandle, id: String, turn: u64) -> Result<(), String> {
-    app.state::<Pages>().want(&id, turn, Wanted::Closed);
-    settle(&app, &id).await
+pub async fn browser_close(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    turn: u64,
+) -> Result<(), String> {
+    let pages = pages_of(&app, window.label());
+    pages.want(&id, turn, Wanted::Closed);
+    settle(&app, window.label(), &pages, &id).await
 }
 
 /// Opens `url` in the default browser instead of a browser tab, where the user chose it
@@ -1350,14 +1457,19 @@ mod tests {
 
     #[test]
     fn a_tab_id_is_held_to_a_webview_label() {
-        assert_eq!(label("3f2a-9b").as_deref(), Ok("browser-3f2a-9b"));
+        assert_eq!(label("main", "3f2a-9b").as_deref(), Ok("browser-3f2a-9b"));
         for id in ["", "main", "a/b", "a b", "../x", &"a".repeat(65)] {
             if id != "main" {
-                assert!(label(id).is_err(), "{id}");
+                assert!(label("main", id).is_err(), "{id}");
             }
         }
         // Every label carries the prefix, so no id names the window's own webview.
-        assert_eq!(label("main").as_deref(), Ok("browser-main"));
+        assert_eq!(label("main", "main").as_deref(), Ok("browser-main"));
+        let other = label("window-7", "main").unwrap();
+        assert_eq!(other, "browser-window-7:main");
+        assert_eq!(super::owner(&other), "window-7");
+        assert_eq!(super::owner("browser-main"), "main");
+        assert_eq!(super::owner("window-7"), "window-7");
     }
 
     const FRAME: Frame = Frame {

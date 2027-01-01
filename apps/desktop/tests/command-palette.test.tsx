@@ -56,6 +56,7 @@ const files = [
 
 const handlers = {
   select: vi.fn(),
+  openInWindow: vi.fn(),
   openSettings: vi.fn(),
   refreshThread: vi.fn(),
   refreshAll: vi.fn(),
@@ -256,6 +257,30 @@ it('opens the chosen thread', async () => {
   await press('Enter');
   expect(handlers.close).toHaveBeenCalledOnce();
   expect(handlers.select).toHaveBeenCalledExactlyOnceWith('t2');
+});
+
+it('opens the chosen thread in a window of its own on Shift+Enter, Ctrl+click or a middle click', async () => {
+  const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Linux x86_64');
+  const ways: ((row: HTMLElement) => boolean)[] = [
+    (row) =>
+      row.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }),
+      ),
+    (row) => row.dispatchEvent(new MouseEvent('click', { ctrlKey: true, bubbles: true })),
+    (row) => row.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true })),
+  ];
+  try {
+    for (const way of ways) {
+      handlers.openInWindow.mockClear();
+      await show();
+      await type('extrema');
+      await act(async () => void way(options()[0]));
+      expect(handlers.openInWindow).toHaveBeenCalledExactlyOnceWith('t2');
+      expect(handlers.select).not.toHaveBeenCalled();
+    }
+  } finally {
+    platform.mockRestore();
+  }
 });
 
 it('opens the chosen file in the open thread, as quick open does', async () => {

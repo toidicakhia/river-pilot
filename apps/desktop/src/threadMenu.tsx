@@ -1,6 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
-import { Fragment, useEffect, useEffectEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useEffectEvent, type MouseEvent, type ReactNode } from 'react';
 import { workflow } from './api';
 import { confirmedLatest } from './provisional';
 import { workspaceChangeBlocked } from './ChangeWorkspace';
@@ -15,13 +14,40 @@ import {
   type ExtensionMetadata,
 } from './extensions';
 import { useOwnerSupports } from './HostChip';
-import { hasCustomHeader, label as shortcutLabel } from './keys';
+import { hasCustomHeader, isExternalBrowserClick, label as shortcutLabel } from './keys';
 import { attachMenuBar } from './menuBar';
 import { MoveUnderMenu, parentChoices } from './MoveUnderMenu';
 import { shownUnread } from './state';
 import { mentionToken } from './threadMentions';
 import { showToast } from './Toast';
 import type { Action, Config, KeyAction, Thread } from './types';
+import { listenHere } from './windowEvents';
+
+/** A row's own controls, which keep their clicks. */
+const CONTROLS =
+  'a, input, .thread-actions, .thread-prs, .thread-sims, .thread-needs-human, .thread-subthreads-toggle, .split-pill-close';
+
+/**
+ * Whether a click on a thread asks for it in a window of its own, as one on a
+ * link does in a browser: with the middle button, or with Ctrl (⌘ on a Mac).
+ */
+export function asksForWindow(event: MouseEvent): boolean {
+  if ((event.target as Element).closest(CONTROLS)) return false;
+  return event.type === 'auxclick'
+    ? event.button === 1
+    : event.button === 0 && isExternalBrowserClick(event);
+}
+
+/** What a thread's row adds to open it in a window of its own when a click asks (`asksForWindow`). */
+export function newWindowClicks(open: () => void) {
+  const take = (event: MouseEvent) => {
+    if (!asksForWindow(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    open();
+  };
+  return { onClickCapture: take, onAuxClick: take };
+}
 
 /** The groups of the thread menu, in the order it draws them. */
 export const THREAD_MENU_GROUPS = ['thread', 'run', 'organise', 'copy', 'danger'] as const;
@@ -67,6 +93,7 @@ export interface ThreadMenuActions {
   toggleUnread(thread: Thread): void;
   closeSplitPane(side: 'left' | 'right'): void;
   openSideBySide(target: string, id: string): void;
+  openInWindow(id: string): void;
   /** `inRow`: asked from the thread's row, whose field it opens; else from the menu bar. */
   rename(thread: Thread, inRow: boolean): void;
   /** Opens the choice of host to fork onto, below `from` when the click came from the window. */
@@ -211,6 +238,17 @@ export const THREAD_MENU: ThreadMenuItem[] = [
       !retired(target.selected),
     run: ({ thread, selected, openSideBySide }) => {
       if (selected) openSideBySide(selected.id, thread.id);
+    },
+  },
+  {
+    id: 'new_window',
+    group: 'thread',
+    label: 'Open in new window',
+    // Another window knows only the threads a host has.
+    enabled: ({ thread }) => !thread.provisional,
+    run: ({ thread, closeMenu, openInWindow }) => {
+      closeMenu();
+      openInWindow(thread.id);
     },
   },
   {
@@ -649,7 +687,7 @@ function ThreadMenuBar({ thread, host }: { thread?: Thread; host: ThreadMenuHost
     if (target && !document.querySelector('dialog[open]')) runThreadAction(id, target);
   });
   useEffect(() => {
-    const listener = listen<string>('river-pilot-thread-action', ({ payload }) => run(payload));
+    const listener = listenHere<string>('river-pilot-thread-action', ({ payload }) => run(payload));
     return () => {
       void listener.then((stop) => stop());
     };

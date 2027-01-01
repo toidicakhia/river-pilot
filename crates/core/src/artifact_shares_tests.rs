@@ -8155,19 +8155,22 @@ async fn verify_opened_handle_confinement_checks_real_os_handle_path() -> Result
         ),
         "Emacs-style sibling rename inside clean workspace must return Transient during live-sync"
     );
-    assert!(matches!(
-        verify_opened_handle_confinement(
-            &emacs_handle,
-            &emacs_canon,
-            &ws_canon,
-            &ws_canon,
-            true,
-            false,
-            &protected,
-            Some(&data_root_canon),
-        ),
-        Err(PreflightError::SecurityOrPrivacy(_))
-    ));
+    let Err(PreflightError::SecurityOrPrivacy(told)) = verify_opened_handle_confinement(
+        &emacs_handle,
+        &emacs_canon,
+        &ws_canon,
+        &ws_canon,
+        true,
+        false,
+        &protected,
+        Some(&data_root_canon),
+    ) else {
+        panic!("a first publish must fail closed as SecurityOrPrivacy");
+    };
+    assert_eq!(
+        told.to_string(),
+        "This file changed while it was being read. Try again."
+    );
     drop(emacs_handle);
 
     // 6. Atomic rename-over save (unlink/replace of an open handle on Linux -> `DeletedAfterOpen`):
@@ -11874,7 +11877,7 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
                 "targetKind": "file",
                 "targetRef": outside_file.to_string_lossy(),
             }),
-            "outside the workspace",
+            "in this thread’s workspace",
         ),
         (
             json!({
@@ -11883,7 +11886,7 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
                 "targetRef": outside_file.to_string_lossy(),
                 "cwd": outside_dir.path().to_string_lossy(),
             }),
-            "outside the workspace",
+            "in this thread’s workspace",
         ),
         (
             json!({
@@ -11892,7 +11895,7 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
                 "targetRef": "confidential.txt",
                 "cwd": outside_dir.path().to_string_lossy(),
             }),
-            "no such file",
+            "moved or deleted",
         ),
     ] {
         let err = handle_in_with_policy(
@@ -11956,7 +11959,7 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
         (
             "share_update",
             json!({ "id": local_outside_share_id }),
-            "Refusing to share file outside the workspace",
+            "Only files in this thread’s workspace can be shared.",
         ),
         (
             "share_set_live_sync",
@@ -12047,7 +12050,7 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
     .await
     .expect_err("peer lacking custom flag must not publish brief referencing withheld thread");
     assert!(
-        format!("{peer_leak_err:#}").contains("private or withheld"),
+        format!("{peer_leak_err:#}").contains("private or restricted thread"),
         "unexpected error: {peer_leak_err:#}"
     );
     // Same brief IS shareable by local user (confirming the flag is non-isolating locally).
@@ -12095,7 +12098,7 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
         let err = format!("{err:#}");
         assert!(!err.contains("AlphaPeerOnlySecretTitle"), "{err}");
         match op {
-            "share_update" => assert!(err.contains("private or withheld"), "{err}"),
+            "share_update" => assert!(err.contains("private or restricted thread"), "{err}"),
             _ => assert_eq!(err, "Not available on this host"),
         }
     }

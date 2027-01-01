@@ -126,6 +126,17 @@ it('attaches the dev window to the daemon the installer runs, with its config', 
   expect(run.daemons).toBe(join(root, 'daemons'));
 });
 
+it('opens another window, with a folder or a link only when one is named', async () => {
+  expect(launch('--new-window').status).toBe(0);
+  expect((await devRun()).args).toBe('--new-window');
+  rmSync(join(root, 'dev-ran'));
+  expect(launch('--new-window', home).status).toBe(0);
+  expect((await devRun()).args).toBe(`--new-window ${home}`);
+  rmSync(join(root, 'dev-ran'));
+  expect(launch('--new-window', 'river-pilot://thread/a').status).toBe(0);
+  expect((await devRun()).args).toBe('--new-window river-pilot://thread/a');
+});
+
 it('runs the dev build its own daemon with no installed daemon, or on request', async () => {
   let result = launch(root);
   expect(result.status).toBe(0);

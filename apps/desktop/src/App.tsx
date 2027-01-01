@@ -35,7 +35,7 @@ import {
   type NavigateOptions,
 } from './navigation';
 import { attachNavigationInputs, keyboardNavigationDirection } from './navigationInputs';
-import { attachSwipeNavigation } from './swipeNavigation';
+import { attachSwipeEvents, attachSwipeNavigation } from './swipeNavigation';
 import { attachUiZoom } from './uiZoom';
 import { replayTouchpadPinches } from './touchpadPinch';
 import { replayLinuxFileDrops } from './linuxFileDrop';
@@ -493,7 +493,7 @@ import { modelEffort, modelEfforts, threadContextWindow } from './models';
 import { holdEffortPreview, releaseEffortPreview, setEffortPreview } from './effortPreview';
 import { ContextMenu } from './ContextMenu';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
-import { movable, ThreadMenus } from './threadMenu';
+import { movable, newWindowClicks, ThreadMenus } from './threadMenu';
 import {
   pendingToast,
   type ResumeAllResult,
@@ -533,6 +533,8 @@ import {
   type ThreadDetails,
   type Warp,
 } from './types';
+import { listenHere } from './windowEvents';
+import { openNewWindow, SEARCH_QUERY_KEY, SELECTED_KEY, windowStorage } from './windowStorage';
 
 type Menu = {
   id: string;
@@ -590,7 +592,6 @@ const FOLLOW_MS = 100;
 /** A pane of a split that has no workspace pane actions to show. */
 /** Before the daemon resolves any workspace's repository. */
 const noRepoUrls: Record<string, string> = {};
-const SEARCH_QUERY_KEY = 'river-pilot-search-query';
 
 function PaneIcon({ side }: { side: 'left' | 'right' }) {
   return (
@@ -920,12 +921,12 @@ export function App() {
   const [home, setHome] = useState('');
   const [navigation] = useState(() =>
     createNavigation(
-      savedThreadLocation(localStorage.getItem('river-pilot-selected') ?? ''),
+      savedThreadLocation(windowStorage.getItem(SELECTED_KEY) ?? ''),
       sessionStorage,
       captureNavigationView,
     ),
   );
-  const [splitStore] = useState(() => createSplitStore(localStorage));
+  const [splitStore] = useState(() => createSplitStore(windowStorage));
   const [paneNav, setPaneNav] = useState(() => ({
     navigation: navigation.getState(),
     split: splitStore.get(),
@@ -988,7 +989,7 @@ export function App() {
       const nextSelected = loc.thread ?? '';
       const nextActivity = !!loc.destination;
       selectedRef.current = nextSelected;
-      localStorage.setItem('river-pilot-selected', nextSelected);
+      windowStorage.setItem(SELECTED_KEY, nextSelected);
       const nextThread = nextSelected
         ? snapshotStore.threadById(stateRef.current).get(nextSelected)
         : undefined;
@@ -1057,6 +1058,7 @@ export function App() {
     [navigation],
   );
   useEffect(() => attachNavigationInputs(window, goHistory, config), [goHistory, config]);
+  useEffect(() => attachSwipeEvents(goHistory), [goHistory]);
   // A two-finger sideways swipe goes Back or Forward where the system "Swipe between pages"
   // setting allows it, read again whenever the window comes forward.
   const swipes = useRef(false);
@@ -1183,9 +1185,9 @@ export function App() {
   const [referenceWaiting, setReferenceWaiting] = useState(false);
   const [backlog, setBacklog] = useState(false);
   const [retired, setRetired] = useState(false);
-  const [query, setQuery] = useState(() => localStorage.getItem(SEARCH_QUERY_KEY) ?? '');
+  const [query, setQuery] = useState(() => windowStorage.getItem(SEARCH_QUERY_KEY) ?? '');
   useEffect(() => {
-    localStorage.setItem(SEARCH_QUERY_KEY, query);
+    windowStorage.setItem(SEARCH_QUERY_KEY, query);
   }, [query]);
   const searchBox = useRef<HTMLInputElement>(null);
   const searchPane = useRef<SearchPaneHandle>(null);
@@ -1249,17 +1251,17 @@ export function App() {
           : undefined;
   const [fullScreen, setFullScreen] = useState<FullScreen>('none');
   const [widths, setWidths] = useState({
-    left: Math.max(SIDEBAR_MIN, Number(localStorage.getItem('river-pilot-left')) || 260),
-    right: Math.max(WORKSPACE_MIN, Number(localStorage.getItem('river-pilot-right')) || 420),
+    left: Math.max(SIDEBAR_MIN, Number(windowStorage.getItem('river-pilot-left')) || 260),
+    right: Math.max(WORKSPACE_MIN, Number(windowStorage.getItem('river-pilot-right')) || 420),
   });
   const [leftPane, setLeftPane] = useState(
-    () => localStorage.getItem('river-pilot-pane-left') !== 'hidden',
+    () => windowStorage.getItem('river-pilot-pane-left') !== 'hidden',
   );
   // The workspace pane shows or hides for every thread at once, or per thread where Settings
   // says so; see `createWorkspacePaneStore`.
   const [workspacePanes] = useState(() =>
     createWorkspacePaneStore(
-      localStorage,
+      windowStorage,
       () =>
         startsOpen(window.screen.width, layoutMode(window.innerWidth) === 'wide', paneStart.get()),
       () => panePerThread.get() === 'thread',
@@ -1418,7 +1420,7 @@ export function App() {
       if (side === 'left') {
         if (layout !== 'narrow') {
           setLeftPane(!leftPane);
-          localStorage.setItem('river-pilot-pane-left', leftPane ? 'hidden' : 'shown');
+          windowStorage.setItem('river-pilot-pane-left', leftPane ? 'hidden' : 'shown');
         } else if (sheet === 'threads') closeSheet();
         else showSheet('threads', selected, keyboard);
         return;
@@ -1914,7 +1916,7 @@ export function App() {
   const persistQueue = useCallback(() => {
     projectSlots();
     saveDeferred(
-      localStorage,
+      windowStorage,
       'hub',
       intentQueue.current.filter((intent) => !awaitingDraft(intent)),
     );
@@ -2304,10 +2306,39 @@ export function App() {
     },
     [cancelFollow, fail, pumpIntents, windowWaits, setState, stateRef, persistQueue, dropShown],
   );
+  /** Takes on edits another window had no answer to as it closed, as if made here. */
+  const adoptIntents = useEffectEvent((left: Intent[]) => {
+    const known = new Set(intentQueue.current.map((intent) => intent.id));
+    const added = left.filter((intent) => !known.has(intent.id));
+    if (!added.length) return;
+    for (const intent of added) {
+      pendingIntents.current.set(intent.id, intent);
+      if (intent.action.action === 'set_flag') beginFlagChange(intent.threadId, intent.id);
+      threadEdits.current.set(intent.threadId, (threadEdits.current.get(intent.threadId) ?? 0) + 1);
+    }
+    intentQueue.current.push(...added);
+    persistQueue();
+    setState((current) => reapplyPending(current, added));
+    markUnconfirmed.current();
+    pumpIntents();
+  });
+  useEffect(() => {
+    if (!initialized) return;
+    const listener = listenHere<{ ask: number; left: string }>(
+      'river-pilot-adopt-edits',
+      ({ payload: { ask, left } }) => {
+        adoptIntents(loadDeferred({ getItem: () => left }, 'hub'));
+        void invoke('window_saved', { ask }).catch(reportUnscoped);
+      },
+    );
+    return () => {
+      void listener.then((stop) => stop());
+    };
+  }, [initialized]);
   // Intents that could not reach this host last time this window was open.
   useEffect(() => {
     if (!initialized) return;
-    intentQueue.current = [...loadDeferred(localStorage, 'hub'), ...intentQueue.current];
+    intentQueue.current = [...loadDeferred(windowStorage, 'hub'), ...intentQueue.current];
     projectSlots();
     for (const intent of loadDeferred(sessionStorage, 'hub'))
       if (intent.moveConfirmed && intent.follow && !pendingFollows.current.has(intent.follow.id))
@@ -2852,6 +2883,14 @@ export function App() {
     },
     [splitStore, select, stateRef, withAtomicSplitNavigation],
   );
+  /** Opens `id` in a window of its own; one its host has not confirmed is only here yet, so here. */
+  const openInWindow = useCallback(
+    (id: string) => {
+      if (provisionalIds.current.has(id)) select(id);
+      else void openNewWindow(id).catch(fail);
+    },
+    [fail, select],
+  );
   /** Focuses the pane holding `id` without adding a history entry. */
   const focusPane = useCallback((id: string) => select(id, { replace: true }), [select]);
   const selectThreadForDrop = useCallback(
@@ -3379,7 +3418,7 @@ export function App() {
   useEffect(
     () =>
       followNotificationClicks(
-        (announced) => listen('river-pilot-open-notification', announced),
+        (announced) => listenHere('river-pilot-open-notification', announced),
         () => invoke<NotificationTarget | null>('take_notification_target'),
         (target) => {
           clicked.current = target;
@@ -3414,7 +3453,7 @@ export function App() {
   useEffect(
     () =>
       followNotificationClicks<string>(
-        (announced) => listen('river-pilot-open-link', announced),
+        (announced) => listenHere('river-pilot-open-link', announced),
         () => invoke<string | null>('take_link'),
         (link) => {
           openedLink.current = link;
@@ -3509,7 +3548,7 @@ export function App() {
       setRetired(true);
       setWarpCollapsed(id, false);
       setLeftPane(true);
-      localStorage.setItem('river-pilot-pane-left', 'shown');
+      windowStorage.setItem('river-pilot-pane-left', 'shown');
     },
     [setWarpCollapsed, navigate, navigation],
   );
@@ -4201,7 +4240,7 @@ export function App() {
     openCounted('settings', 'menu', settings !== false, () => setSettings('general')),
   );
   useEffect(() => {
-    const listener = listen<string>('river-pilot-file-action', ({ payload }) => {
+    const listener = listenHere<string>('river-pilot-file-action', ({ payload }) => {
       // Counted where it acts: it starts a thread, or opens the folder dialog.
       if (payload === 'new-thread') {
         trackCommand('new_thread', 'menu');
@@ -4223,7 +4262,7 @@ export function App() {
     else openLinkedThread(target.threadId);
   });
   useEffect(() => {
-    const listener = listen<TrayOpenTarget>('river-pilot-tray-open', ({ payload }) => {
+    const listener = listenHere<TrayOpenTarget>('river-pilot-tray-open', ({ payload }) => {
       openFromTray(payload);
     });
     return () => {
@@ -4505,10 +4544,10 @@ export function App() {
         const meta = await invoke<ExtensionMetadata | undefined>('extension_metadata');
         if (meta) setExtensionMetadata(meta);
       })().catch(() => {});
-      stops.push(await listen('river-pilot-open-settings', () => nativeOpenSettings()));
-      stops.push(await listen('river-pilot-all-work', () => showDestination('history')));
+      stops.push(await listenHere('river-pilot-open-settings', () => nativeOpenSettings()));
+      stops.push(await listenHere('river-pilot-all-work', () => showDestination('history')));
       stops.push(
-        await listen<string>('river-pilot-debug-action', ({ payload }) => {
+        await listenHere<string>('river-pilot-debug-action', ({ payload }) => {
           if (payload === 'next-message') {
             setDebugPanel(true);
           } else if (payload === 'toggle-inline-tab-status') {
@@ -4518,7 +4557,7 @@ export function App() {
       );
 
       stops.push(
-        await listen<{ project: Project; threads: string[] }>(
+        await listenHere<{ project: Project; threads: string[] }>(
           'river-pilot-open-project',
           ({ payload }) => {
             setLaunched(payload.project);
@@ -4599,7 +4638,6 @@ export function App() {
             config: Config;
             welcome: WelcomeState;
             project: Project | null;
-            launchThreads: string[] | null;
             notices?: NeedsYouNotice[];
             warps: Warp[];
             /** As at bootstrap: a daemon upgraded across a reconnect names them now. */
@@ -4649,7 +4687,6 @@ export function App() {
         if (configsHeard === configsBefore) setConfig(mergeConfig(snapshot.config));
         setNotices(snapshot.notices ?? []);
         if (snapshot.project) setLaunched(snapshot.project);
-        if (snapshot.launchThreads) focusProject(snapshot.launchThreads);
         setWelcome(snapshot.welcome);
         if (!needsHeard) needsHuman = snapshot.needsHuman ?? needsHuman;
         if (!repoUrlsHeard) repoUrls = snapshot.repoUrls ?? repoUrls;
@@ -4668,7 +4705,7 @@ export function App() {
         rowsStore.invalidate();
         transcripts.reread();
       };
-      const bootstrap = async () => {
+      const bootstrap = async (again = false): Promise<void> => {
         ready = false;
         const start = ++epoch.current;
         peerReadStart = start;
@@ -4683,7 +4720,6 @@ export function App() {
               config: Config;
               configPath: string;
               project: Project | null;
-              launchThreads: string[] | null;
               error: string | null;
               /** Absent from a daemon that predates Needs-you notices. */
               notices?: NeedsYouNotice[];
@@ -4794,7 +4830,6 @@ export function App() {
         setConfigPath(snapshot.configPath);
         setHome(snapshot.home);
         if (snapshot.project) setLaunched(snapshot.project);
-        if (snapshot.launchThreads) focusProject(snapshot.launchThreads);
         if (snapshot.error) reportUnscoped(snapshot.error);
         setNotices(snapshot.notices ?? []);
         setResolvedControls((current) =>
@@ -4802,7 +4837,16 @@ export function App() {
         );
         ready = true;
         for (const batch of buffered.splice(0)) if (batch.through > rows.through) applyRows(batch);
-        await invoke('tail_from', { after: rowsStore.get().through, generation: rows.generation });
+        const joined = await invoke<boolean | undefined>('tail_from', {
+          after: rowsStore.get().through,
+          // Where the rows read end: rows heard since say nothing of those between.
+          read: rows.through,
+          generation: rows.generation,
+          again,
+        });
+        // Another window's stream started past these rows. Rows read now that this
+        // window hears it reach where it does.
+        if (joined === false && !disposed) return bootstrap(true);
         transcripts.reread();
         if (!loaded) {
           loaded = true;
@@ -4848,7 +4892,7 @@ export function App() {
       reloadRef.current = retry;
       peerReadRef.current = refreshEventState;
       stops.push(
-        await listen<string>('river-pilot-refresh', ({ payload }) => {
+        await listenHere<string>('river-pilot-refresh', ({ payload }) => {
           // The menu's own items, past the key handler: reported here.
           const all = payload === 'refresh-all';
           trackCommand(all ? 'refresh_all' : 'refresh_thread', 'menu');
@@ -4857,7 +4901,7 @@ export function App() {
         }),
       );
       stops.push(
-        await listen<string>('river-pilot-stop-all', ({ payload }) => {
+        await listenHere<string>('river-pilot-stop-all', ({ payload }) => {
           if (payload === 'resume-all') {
             void resumeAll().catch(fail);
           } else
@@ -5260,6 +5304,10 @@ export function App() {
           // Counted where it acts: it starts a thread, or opens the folder dialog.
           take();
           newThread(() => undefined);
+          break;
+        case 'new_window':
+          take();
+          void openNewWindow().catch(fail);
           break;
         case 'new_thread_dialog':
           // Its dialog showing already: nothing changes, and nothing counts.
@@ -5719,8 +5767,8 @@ export function App() {
       endResize.current = undefined;
       if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
       setWidths(next);
-      localStorage.setItem(`river-pilot-${side}`, String(next[side]));
-      if (otherWidth) localStorage.setItem(`river-pilot-${otherSide}`, String(next[otherSide]));
+      windowStorage.setItem(`river-pilot-${side}`, String(next[side]));
+      if (otherWidth) windowStorage.setItem(`river-pilot-${otherSide}`, String(next[otherSide]));
     };
     const endPointer = (e: PointerEvent) => {
       if (e.pointerId === pointer) stop();
@@ -6076,6 +6124,7 @@ export function App() {
     beginSort,
     swallowSortedClick,
     openFromSidebar,
+    openInWindow,
     openThreadMenu,
     setRenaming,
     closeThread,
@@ -7116,6 +7165,7 @@ export function App() {
                   if (target?.warp) setWarpCollapsed(target.warp, false);
                   select(id);
                 }}
+                openInWindow={openInWindow}
                 openSettings={(target) => setSettings(target ?? 'general')}
                 refreshThread={refreshThread}
                 refreshAll={refreshAll}
@@ -7243,6 +7293,7 @@ export function App() {
               toggleUnread,
               closeSplitPane,
               openSideBySide,
+              openInWindow,
               // From a row's own menu, in that row; from the menu bar, whose thread's row may be
               // hidden anywhere (a fold, a filter, a closed section, a split, a hidden sidebar), in a
               // dialog of its own.
@@ -7398,6 +7449,7 @@ interface SidebarHandlers {
   beginSort(event: React.PointerEvent<HTMLDivElement>, thread: Thread): void;
   swallowSortedClick(event: React.MouseEvent): void;
   openFromSidebar(id: string): void;
+  openInWindow(id: string): void;
   openThreadMenu(id: string, x: number, y: number, row: Element): void;
   setRenaming(value: { id: string; value: string }): void;
   closeThread(id: string): void;
@@ -7565,6 +7617,7 @@ const SidebarThread = memo(function SidebarThread({
   } satisfies Parameters<typeof threadIndicatorState>[0];
   const RowControl = rename ? 'div' : 'button';
   const open = rename ? undefined : () => handlers.current.openFromSidebar(t.id);
+  const ownWindow = newWindowClicks(() => handlers.current.openInWindow(t.id));
   return (
     <div
       key={t.id}
@@ -7578,7 +7631,11 @@ const SidebarThread = memo(function SidebarThread({
       className={`thread-row ${compact ? 'compact' : ''} ${rowSelected ? 'selected' : ''} ${t.movedTo ? 'moved' : ''}`}
       style={threadStyleProperties(t, rowWarp)}
       onPointerDown={nested ? undefined : (e) => handlers.current.beginSort(e, t)}
-      onClickCapture={(e) => handlers.current.swallowSortedClick(e)}
+      onClickCapture={(e) => {
+        handlers.current.swallowSortedClick(e);
+        if (!e.isPropagationStopped()) ownWindow.onClickCapture(e);
+      }}
+      onAuxClick={ownWindow.onAuxClick}
       onContextMenu={(e) => {
         e.preventDefault();
         handlers.current.openThreadMenu(t.id, e.clientX, e.clientY, e.currentTarget);
@@ -8421,6 +8478,8 @@ const SplitPairRow = memo(function SplitPairRow({
   const leftSel = useRowSelection(selectionStore, left?.id ?? '', Boolean(left?.unread));
   const rightSel = useRowSelection(selectionStore, right?.id ?? '', Boolean(right?.unread));
   const sides = [['left', left, leftSel] as const, ['right', right, rightSel] as const];
+  const ownWindow = (id: string) =>
+    newWindowClicks(() => envStore.get().rowHandlers.current.openInWindow(id));
   return (
     <div
       data-thread={pairHost}
@@ -8443,7 +8502,11 @@ const SplitPairRow = memo(function SplitPairRow({
               data-unread={sel.unread || undefined}
               style={threadStyleProperties(t, undefined)}
               onPointerDown={(e) => envStore.get().beginPillDrag(e, t)}
-              onClickCapture={(e) => envStore.get().swallowSortedClick(e)}
+              onClickCapture={(e) => {
+                envStore.get().swallowSortedClick(e);
+                if (!e.isPropagationStopped()) ownWindow(t.id).onClickCapture(e);
+              }}
+              onAuxClick={ownWindow(t.id).onAuxClick}
             >
               <button
                 className="thread-select"
@@ -9245,6 +9308,7 @@ const SidebarThreads = memo(function SidebarThreads({
           toolOutput={config.search.toolOutput}
           controls={{
             menu: openThreadMenu,
+            openInWindow: (id) => rowHandlers.current.openInWindow(id),
             confirming: confirmingMoveId,
             actions: threadActions,
             rename: renameField,

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import {
   DRAFT_SAVE_MS,
+  adoptDraft,
   clearSent,
   composerDraft,
   discardDraft,
@@ -15,6 +16,7 @@ import {
   orphanDrafts,
   rememberScroll,
   sendRev,
+  sentRev,
   setComposeHosts,
   subscribeComposerDraft,
   updateComposerDraft,
@@ -102,6 +104,94 @@ describe('composer drafts', () => {
     expect(hostNeverAnswers).toHaveBeenCalledOnce();
     expect(install).toHaveBeenCalledWith('260929-abcdef01', 'release');
     expect(disk.disk.get(t.id)?.text).toBe('typed just before Restart');
+  });
+
+  it('shows what another window typed, unless this one typed later', async () => {
+    const disk = store();
+    const t = thread();
+    const told = vi.fn();
+    subscribeComposerDraft(t.id, told);
+    expect(hasComposerDraft(t)).toBe(false);
+    adoptDraft({ threadId: t.id, text: 'from the other window', attachments: [], rev: sendRev() });
+    expect(told).toHaveBeenCalledOnce();
+    expect(hasComposerDraft(t)).toBe(true);
+    expect(composerDraft(t).text).toBe('from the other window');
+
+    const before = sendRev();
+    type(t.id, 'typed here since');
+    adoptDraft({ threadId: t.id, text: 'late', attachments: [], rev: before });
+    expect(composerDraft(t).text).toBe('typed here since');
+
+    // Sent from the other window: nothing typed here is written over that.
+    adoptDraft({ threadId: t.id, text: '', attachments: [], rev: sendRev() });
+    expect(composerDraft(t).text).toBe('');
+    await flushDrafts(t.id);
+    expect(disk.writes).toEqual([]);
+  });
+
+  it('keeps in every window and on disk what was typed after the text a send took', async () => {
+    const disk = store();
+    const t = thread();
+    composerDraft(t);
+    type(t.id, 'to send');
+    const sent = composerDraft(t);
+    const rev = sentRev(t.id);
+    await flushDrafts(t.id);
+    // An earlier save of the text sent, landing late, does not bring it back.
+    expect(disk.disk.get(t.id)!.rev).toBeLessThan(rev);
+
+    // Another window types while the send waits for its host, saves, and closes.
+    const later = { threadId: t.id, text: 'typed there', attachments: [], rev: sendRev() + 1 };
+    expect(later.rev).toBeGreaterThan(rev);
+    adoptDraft(later);
+    clearSent(t.id, sent, rev);
+    expect(composerDraft(t).text).toBe('typed there');
+
+    // In the window that typed it, the send arrives as an older, empty draft.
+    const there = thread();
+    composerDraft(there);
+    adoptDraft({ threadId: there.id, text: 'to send', attachments: [], rev: 5 });
+    type(there.id, 'typed there');
+    adoptDraft({ threadId: there.id, text: '', attachments: [], rev: 6 });
+    expect(composerDraft(there).text).toBe('typed there');
+    await flushDrafts(there.id);
+    expect(disk.disk.get(there.id)).toMatchObject({ text: 'typed there' });
+
+    // One that shows just the text sent is emptied.
+    const same = thread();
+    composerDraft(same);
+    adoptDraft({ threadId: same.id, text: 'to send', attachments: [], rev: 5 });
+    expect(sentRev(same.id)).toBe(6);
+    adoptDraft({ threadId: same.id, text: '', attachments: [], rev: 6 });
+    expect(composerDraft(same).text).toBe('');
+  });
+
+  it('starts from the newest of what it read and what another window told it', async () => {
+    const disk = store();
+    for (const [told, read] of [
+      [1, 2],
+      [2, 1],
+      [2, 2],
+    ]) {
+      const t = thread();
+      const kept = (rev: number) => ({
+        threadId: t.id,
+        text: `revision ${rev}`,
+        attachments: [],
+        rev,
+      });
+      // Told of an edit while the store was still being read.
+      adoptDraft(kept(told!));
+      loadDrafts([kept(read!)]);
+      expect(composerDraft(t).text).toBe('revision 2');
+      // The same edit, told again or late, changes nothing.
+      adoptDraft(kept(2));
+      adoptDraft(kept(1));
+      expect(composerDraft(t).text).toBe('revision 2');
+      type(t.id, 'revision 2, and on');
+      await flushDrafts(t.id);
+      expect(disk.disk.get(t.id)?.text).toBe('revision 2, and on');
+    }
   });
 
   it('prefers the local draft over the one an older build saved on the host', () => {

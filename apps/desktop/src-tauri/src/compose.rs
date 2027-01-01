@@ -15,7 +15,7 @@ use river_pilot_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tracing::error;
 
 use crate::app::Hub;
@@ -152,16 +152,42 @@ pub async fn compose_load(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn compose_save_draft(app: AppHandle, draft: Draft) -> Result<bool, String> {
-    blocking(app, move |compose| compose.save_draft(draft)).await
+pub async fn compose_save_draft(
+    app: AppHandle,
+    window: WebviewWindow,
+    draft: Draft,
+) -> Result<bool, String> {
+    let saved = draft.clone();
+    let newest = blocking(app.clone(), move |compose| compose.save_draft(draft)).await?;
+    if newest {
+        tell_others(&app, &window, saved);
+    }
+    Ok(newest)
+}
+
+/// What the other windows show in the message box of `draft`'s thread: the
+/// windows share the store, and each keeps its own copy of what it shows.
+fn tell_others(app: &AppHandle, window: &WebviewWindow, draft: Draft) {
+    crate::windows::tell_others(app, window.label(), "river-pilot-draft", draft);
+}
+
+/// `thread_id`'s message box emptied at `rev`.
+fn emptied(thread_id: String, rev: u64) -> Draft {
+    Draft {
+        thread_id,
+        text: String::new(),
+        attachments: Vec::new(),
+        rev,
+        host: String::new(),
+    }
 }
 
 /// Deletes every draft, outbox message and answer this window keeps, as
 /// deleting local history does, and takes new ones again.
 #[tauri::command]
-pub async fn compose_clear(app: AppHandle) -> Result<(), String> {
+pub async fn compose_clear(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     let clear_app = app.clone();
-    blocking(app, move |compose| {
+    blocking(app.clone(), move |compose| {
         let preview_result = clear_app
             .try_state::<crate::page_preview::PagePreviews>()
             .map(|previews| previews.clear_storage())
@@ -170,7 +196,9 @@ pub async fn compose_clear(app: AppHandle) -> Result<(), String> {
         preview_result?;
         compose_result
     })
-    .await
+    .await?;
+    crate::windows::forget_history(&app, window.label());
+    Ok(())
 }
 
 /// Refuses new drafts, messages and answers while local history is being
@@ -199,10 +227,20 @@ pub async fn compose_unseal(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn compose_discard_draft(
     app: AppHandle,
+    window: WebviewWindow,
     thread_id: String,
     rev: u64,
 ) -> Result<bool, String> {
-    blocking(app, move |compose| compose.discard_draft(&thread_id, rev)).await
+    let discarded = thread_id.clone();
+    let gone = blocking(app.clone(), move |compose| {
+        compose.discard_draft(&discarded, rev)
+    })
+    .await?;
+    if gone {
+        // Newer than the copy of `rev` a window may hold.
+        tell_others(&app, &window, emptied(thread_id, rev.saturating_add(1)));
+    }
+    Ok(gone)
 }
 
 /// A sent message. Its thread is marked for the window's registry of
@@ -235,6 +273,7 @@ pub struct Message {
 #[tauri::command]
 pub async fn compose_send(
     app: AppHandle,
+    window: WebviewWindow,
     message: Message,
     cleared_rev: Option<u64>,
 ) -> Result<(), String> {
@@ -270,7 +309,14 @@ pub async fn compose_send(
         unconfirmed: false,
         page: message.page,
     };
-    blocking(app, move |compose| compose.send(outgoing, cleared_rev)).await?;
+    let thread_id = outgoing.thread_id.clone();
+    blocking(app.clone(), move |compose| {
+        compose.send(outgoing, cleared_rev)
+    })
+    .await?;
+    if let Some(rev) = cleared_rev {
+        tell_others(&app, &window, emptied(thread_id, rev));
+    }
     // Counted once it is in the outbox: one that failed is sent again.
     if let Some(sent) = sent {
         usage.track(sent);

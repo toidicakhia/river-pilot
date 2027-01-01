@@ -36,9 +36,22 @@ pub struct Updates {
     /// sends only a change.
     published: Mutex<Option<String>>,
     /// The window's restart sequence's drain of its daemon (`restart_drain`),
-    /// by the sequence's id: `install` takes it, `release_restart` drops
+    /// by its window's label and the sequence's id: `install` takes it, `release_restart` drops
     /// it. `None` in the drain means no daemon runs to drain.
-    held: tokio::sync::Mutex<Option<(u64, Option<crate::hub::RestartDrain>)>>,
+    held: tokio::sync::Mutex<Option<HeldDrain>>,
+}
+
+/// The drain one window's restart sequence holds. Each window numbers its own.
+struct HeldDrain {
+    window: String,
+    sequence: u64,
+    drain: Option<crate::hub::RestartDrain>,
+}
+
+impl HeldDrain {
+    fn is_of(&self, window: &str, sequence: u64) -> bool {
+        self.window == window && self.sequence == sequence
+    }
 }
 
 #[derive(Default)]
@@ -1319,6 +1332,21 @@ fn ensure_reviewed(app: &AppHandle, reviewed_build: &str, reviewed_channel: Chan
     Ok(())
 }
 
+/// Takes the drain `window`'s sequence `id` holds. Another's stays held.
+fn take_held(
+    held: &mut Option<HeldDrain>,
+    window: &str,
+    id: u64,
+) -> Result<Option<crate::hub::RestartDrain>> {
+    let owner = held
+        .take_if(|owner| owner.is_of(window, id))
+        .with_context(|| match held {
+            Some(_) => "Another restart holds new turns; restart again",
+            None => "The restart no longer holds new turns; restart again",
+        })?;
+    Ok(owner.drain)
+}
+
 /// The draining step of the window's restart sequence (`restartSequence.ts`):
 /// drains the window's daemon, so it starts no new turn, holds that drain
 /// for sequence `id` until `install` takes it or `release_restart` drops
@@ -1326,6 +1354,7 @@ fn ensure_reviewed(app: &AppHandle, reviewed_build: &str, reviewed_channel: Chan
 /// a daemon is there but cannot be drained.
 pub async fn restart_drain(
     app: &AppHandle,
+    window: &str,
     id: u64,
     reviewed_build: &str,
     reviewed_channel: Channel,
@@ -1334,27 +1363,35 @@ pub async fn restart_drain(
     ensure_reviewed(app, reviewed_build, reviewed_channel)?;
     let updates = app.state::<Updates>();
     let mut held = updates.held.lock().await;
+    ensure!(
+        held.as_ref().is_none_or(|owner| owner.window == window),
+        "River Pilot is already restarting from another window"
+    );
     // A sequence the window ended without letting go, as when it reloaded.
     held.take();
     let drain = crate::hub::drain_for_restart().await?;
     let turns = drain.as_ref().map_or(0, |drain| drain.turns);
-    *held = Some((id, drain));
+    *held = Some(HeldDrain {
+        window: window.to_owned(),
+        sequence: id,
+        drain,
+    });
     Ok(turns)
 }
 
 /// The waiting step: counts the turns running under sequence `id`'s drain
 /// again, failing, and letting go, once that drain no longer holds.
-pub async fn restart_turns(app: &AppHandle, id: u64) -> Result<u64> {
+pub async fn restart_turns(app: &AppHandle, window: &str, id: u64) -> Result<u64> {
     let updates = app.state::<Updates>();
     let mut held = updates.held.lock().await;
-    let Some((owner, drain)) = held.as_mut() else {
+    let Some(owner) = held.as_mut() else {
         bail!("The restart no longer holds new turns; restart again");
     };
     ensure!(
-        *owner == id,
+        owner.is_of(window, id),
         "Another restart holds new turns; restart again"
     );
-    let Some(drain) = drain else {
+    let Some(drain) = &mut owner.drain else {
         return Ok(0);
     };
     let counted = drain.count().await;
@@ -1364,13 +1401,16 @@ pub async fn restart_turns(app: &AppHandle, id: u64) -> Result<u64> {
     counted
 }
 
-/// Leaving the sequence: lets go of sequence `id`'s drain, or of any with
-/// no `id` (a window that loaded holds no sequence), so the daemon starts
-/// turns again.
-pub async fn release_restart(app: &AppHandle, id: Option<u64>) {
+/// Leaving the sequence: lets go of the drain `window`'s sequence `id` holds,
+/// or any of its with no `id` (a window that loaded, or closed, holds none), so
+/// the daemon starts turns again.
+pub async fn release_restart(app: &AppHandle, window: &str, id: Option<u64>) {
     let updates = app.state::<Updates>();
     let mut held = updates.held.lock().await;
-    if id.is_none() || held.as_ref().is_some_and(|(owner, _)| Some(*owner) == id) {
+    if held
+        .as_ref()
+        .is_some_and(|owner| owner.window == window && id.is_none_or(|id| id == owner.sequence))
+    {
         held.take();
     }
 }
@@ -1383,6 +1423,7 @@ pub async fn release_restart(app: &AppHandle, id: Option<u64>) {
 /// running turns are interrupted, as the dialog says.
 pub async fn install(
     app: &AppHandle,
+    window: &str,
     reviewed_build: &str,
     reviewed_channel: Channel,
     sequence: Option<u64>,
@@ -1403,17 +1444,7 @@ pub async fn install(
     };
     let drain = match sequence {
         None => None,
-        Some(id) => {
-            let mut held = updates.held.lock().await;
-            let (owner, drain) = held
-                .take()
-                .context("The restart no longer holds new turns; restart again")?;
-            ensure!(
-                owner == id,
-                "Another restart holds new turns; restart again"
-            );
-            drain
-        }
+        Some(id) => take_held(&mut *updates.held.lock().await, window, id)?,
     };
     let mut drain = drain;
     ensure_reviewed(app, reviewed_build, reviewed_channel)?;
@@ -1567,15 +1598,31 @@ mod tests {
     use tokio::{sync::oneshot, time::timeout};
 
     use super::{
-        CHECK_INTERVAL, Channel, Failed, InstallOutcome, LaunchRecord, MAX_CHECK_INTERVAL,
-        SCHEDULE_TICK, disable_before_adopting, failed_in, installable, next_check,
-        resolve_channel, scheduled, slept,
+        CHECK_INTERVAL, Channel, Failed, HeldDrain, InstallOutcome, LaunchRecord,
+        MAX_CHECK_INTERVAL, SCHEDULE_TICK, disable_before_adopting, failed_in, installable,
+        next_check, resolve_channel, scheduled, slept, take_held,
     };
 
     /// The active update channel prefers the installer's persisted channel for
     /// signed builds, then `config.toml`, then the running build's channel, so
     /// installing a release-packaged DMG while configured on Main still tracks
     /// and reports Main.
+    #[test]
+    fn a_restart_takes_its_own_hold_and_leaves_another_windows() {
+        let mut held = Some(HeldDrain {
+            window: "main".to_owned(),
+            sequence: 1,
+            drain: None,
+        });
+        // Each window numbers its own sequences.
+        assert!(take_held(&mut held, "window-a", 1).is_err());
+        assert!(take_held(&mut held, "main", 2).is_err());
+        assert!(held.is_some());
+        assert!(take_held(&mut held, "main", 1).is_ok());
+        assert!(held.is_none());
+        assert!(take_held(&mut held, "main", 1).is_err());
+    }
+
     #[test]
     fn resolve_channel_prefers_persisted_channel_over_installed_build_channel() {
         let release_build = Build {

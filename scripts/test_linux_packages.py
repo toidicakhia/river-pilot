@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -284,6 +285,10 @@ class LinuxPackagesTests(unittest.TestCase):
                 )
                 desktop = deb_files["/usr/share/applications/ai.river.pilot.desktop"]
                 self.assertIn('Exec="/usr/lib/river-pilot/river-pilot-window" %U', desktop)
+                self.assertIn("\nActions=new-window;\n\n[Desktop Action new-window]\n", desktop)
+                self.assertIn(
+                    'Exec="/usr/lib/river-pilot/river-pilot-window" --new-window\n', desktop
+                )
                 self.assertIn("Icon=ai.river.pilot", desktop)
                 self.assertIn("MimeType=x-scheme-handler/river-pilot;", desktop)
                 self.assertIn("StartupWMClass=river-pilot", desktop)
@@ -616,6 +621,44 @@ class LinuxPackagesTests(unittest.TestCase):
         self.assertEqual(len(set(hashes)), 4, "each platform archive must have a distinct SHA-256")
         for target in ("Linux_x86_64", "Linux_arm64", "Darwin_x86_64", "Darwin_arm64"):
             self.assertIn(target, run_script)
+
+
+class MacLauncherTests(unittest.TestCase):
+    def test_the_installed_mac_command_hands_over_a_new_window_with_what_it_opens(self) -> None:
+        installer = (ROOT / "install.sh").read_text()
+        [written] = re.findall(r'cat > "\$launcher" (<<EOF\n#!/bin/sh\n.*?\nEOF\n)', installer, re.DOTALL)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            binary = root / "River Pilot.app/Contents/MacOS/river-pilot"
+            binary.parent.mkdir(parents=True)
+            binary.write_text('#!/bin/sh\nprintf "%s|" "$@" > "$RAN.part"\nmv "$RAN.part" "$RAN"\n')
+            binary.chmod(0o755)
+            launcher = root / "river-pilot"
+            app = str(root / "River Pilot.app")
+            script = subprocess.run(
+                ["sh", "-c", f"cat {written}"], env={**os.environ, "app": app}, capture_output=True, text=True, check=True
+            ).stdout
+            launcher.write_text(script)
+            launcher.chmod(0o755)
+            for index, (args, handed) in enumerate(
+                [
+                    (["--new-window"], "--new-window|"),
+                    (["--new-window", str(root)], f"--new-window|{root}|"),
+                    (["--new-window", "river-pilot://thread/a"], "--new-window|river-pilot://thread/a|"),
+                    ([str(root)], f"{root}|"),
+                    ([], f"{root}|"),
+                ]
+            ):
+                ran = root / f"ran-{index}"
+                env = {**os.environ, "RAN": str(ran), "XDG_STATE_HOME": str(root / "state")}
+                result = subprocess.run([launcher, *args], env=env, cwd=root, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # The window starts in the background.
+                deadline = time.monotonic() + 10
+                while not ran.exists():
+                    self.assertLess(time.monotonic(), deadline, args)
+                    time.sleep(0.01)
+                self.assertEqual(ran.read_text(), handed)
 
 
 if __name__ == "__main__":

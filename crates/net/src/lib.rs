@@ -21,6 +21,7 @@ pub mod endpoint;
 pub mod frame;
 pub mod log_filter;
 pub mod paths;
+mod refused;
 pub mod settings;
 
 #[cfg(test)]
@@ -31,6 +32,8 @@ mod endpoint_tests;
 mod frame_tests;
 #[cfg(test)]
 mod log_filter_tests;
+#[cfg(test)]
+mod refused_tests;
 #[cfg(test)]
 mod settings_tests;
 

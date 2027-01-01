@@ -9,8 +9,16 @@
   "new_thread_dialog": {
     "scope": "app",
     "label": "New thread with options",
-    "keys": ["cmd+shift+n"],
+    "keys": ["cmd+alt+n"],
+    "yields": true,
     "opens": true
+  },
+  "new_window": {
+    "scope": "app",
+    "label": "New window",
+    "keys": ["cmd+shift+n"],
+    "yields": true,
+    "opens": false
   },
   "new_debug_thread": {
     "scope": "app",

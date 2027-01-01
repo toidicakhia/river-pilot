@@ -161,7 +161,7 @@ fn build_media_response(
     // Windows WebView2 serves the main window from `http://tauri.localhost` and media
     // streams from `http://<scheme>.<id>.localhost` (a distinct origin), so responses
     // must set `Cross-Origin-Resource-Policy: cross-origin` while `protocol()` enforces
-    // `ctx.webview_label() == "main"` and a registered 128-bit stream token.
+    // `windows::is_app(ctx.webview_label())` and a registered 128-bit stream token.
     let mut builder = HttpResponse::builder()
         .status(status)
         .header(header::CONTENT_TYPE, media_type)
@@ -219,7 +219,7 @@ pub fn protocol<R: Runtime>(
     request: HttpRequest<Vec<u8>>,
     responder: UriSchemeResponder,
 ) {
-    if ctx.webview_label() != "main" {
+    if !crate::windows::is_app(ctx.webview_label()) {
         responder.respond(empty_response(StatusCode::NOT_FOUND));
         return;
     }

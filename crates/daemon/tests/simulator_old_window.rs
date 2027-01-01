@@ -8,9 +8,6 @@
     reason = "tests start the programs they test directly"
 )]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use anyhow::{Result, ensure};
 use river_pilot_daemon::run;
 use serde_json::json;
@@ -18,28 +15,16 @@ use serde_json::json;
 mod common;
 mod simulator;
 
-use simulator::{DEVICE, Machine, Window, adb, started, until};
+use simulator::{DEVICE, FakeEmulator, Machine, Window, adb, started, until};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_window_holds_off_shutdowns_while_it_is_connected() -> Result<()> {
     let booted_by = format!("pane:{}", uuid::Uuid::new_v4());
     // SAFETY: this is the only test in this binary and nothing has read the environment yet.
     let mut machine = unsafe { Machine::owned_by(&[booted_by.as_str()])? };
-    // The emulator: a process of its own, which ends once its folder is gone, so a shutdown
-    // made by mistake ends at once and is told apart.
-    let mut emulator = std::process::Command::new("/bin/sh")
-        .args(["-c", "while [ -d \"$0\" ]; do sleep 0.1; done"])
-        .arg(machine.home.path())
-        .spawn()?;
-    machine.emulator_is(emulator.id())?;
-    let ended = Arc::new(AtomicBool::new(false));
-    let reaper = {
-        let ended = Arc::clone(&ended);
-        std::thread::spawn(move || {
-            let _ = emulator.wait();
-            ended.store(true, Ordering::SeqCst);
-        })
-    };
+    // The emulator: a stdin-bound process of its own, so a shutdown made by mistake ends at once
+    // and teardown never depends on `TempDir::drop` removing `machine.home`.
+    let emulator = FakeEmulator::start(&mut machine)?;
     let daemon = started(&machine.dirs).await?;
     let old = Window::open(
         &machine.dirs,
@@ -65,7 +50,7 @@ async fn an_old_window_holds_off_shutdowns_while_it_is_connected() -> Result<()>
         )
         .await?;
     ensure!(
-        !adb(&machine.log).contains("emu kill") && !ended.load(Ordering::SeqCst),
+        !adb(&machine.log).contains("emu kill") && !emulator.ended(),
         "shut down the emulator while a window from before the lifecycle was connected: {}",
         adb(&machine.log)
     );
@@ -78,7 +63,7 @@ async fn an_old_window_holds_off_shutdowns_while_it_is_connected() -> Result<()>
         simulator::stopped(daemon).await? == run::Stopped::Done,
         "the daemon did not stop"
     );
+    emulator.stop()?;
     drop(machine);
-    reaper.join().expect("the reaper");
     Ok(())
 }

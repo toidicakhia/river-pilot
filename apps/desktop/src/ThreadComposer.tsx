@@ -128,7 +128,7 @@ import {
   clearFirstRoute,
   clearSent,
   composerDraft,
-  sendRev,
+  sentRev,
   useComposerDraft,
   useComposerPosition,
 } from './composerDrafts';
@@ -1142,7 +1142,7 @@ function ThreadComposerInner({
     );
     if (!prompt.trim() && current.attachments.length === 0) return;
     const attachedFiles = current.attachments;
-    const clearedRev = sendRev();
+    const clearedRev = sentRev(thread.id);
     // A send held on its model goes only if the host serves the model now;
     // if not, nothing is sent and the composer keeps everything.
     if (check !== undefined) {

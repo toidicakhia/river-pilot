@@ -341,7 +341,7 @@ impl ApprovalState {
         item_id: &str,
         epochs: Epochs,
         answer: oneshot::Sender<bool>,
-        (reason, human_only): (Option<ApprovalRule>, bool),
+        (reason, human_only, required_share_digest): (Option<ApprovalRule>, bool, Option<String>),
         turn_session: Option<Option<u64>>,
     ) -> u64 {
         let generation = APPROVAL_GENS.fetch_add(1, Ordering::Relaxed);
@@ -357,6 +357,7 @@ impl ApprovalState {
                 external: turn_session.is_none(),
                 session,
                 human_only,
+                required_share_digest,
             },
         );
         if let Some(session) = turn_session {
@@ -418,6 +419,10 @@ struct PendingApproval {
     external: bool,
     session: Option<u64>,
     human_only: bool,
+    /// When set, `Action::Approve { allow: true }` must echo this exact
+    /// `confirmationDigest` in `answers["confirmationDigest"]` so older clients
+    /// lacking public-snapshot UI/revocation support cannot approve it.
+    required_share_digest: Option<String>,
 }
 
 /// Numbers each claim `Agent::approve_for_thread` makes, so it settles only
@@ -2742,6 +2747,16 @@ impl Agent {
             .is_some_and(|pending| pending.human_only)
     }
 
+    /// Returns the required `confirmationDigest` that `Action::Approve { allow: true }`
+    /// must echo in `answers["confirmationDigest"]` for a public-snapshot share prompt.
+    pub(crate) fn required_share_digest(&self, id: &str) -> Option<String> {
+        self.approvals
+            .lock()
+            .pending
+            .get(id)
+            .and_then(|pending| pending.required_share_digest.clone())
+    }
+
     /// Asks the user to allow a tool call the policy holds, unless they
     /// allowed its rule for the rest of `thread_id`. A thread row that
     /// cannot be read allows nothing.
@@ -2765,18 +2780,32 @@ impl Agent {
                 .share_digests
                 .remove(&(thread_id.to_owned(), key.clone()));
         }
-        let (arguments, human_only, share_digest) = if share_args_key.is_some() {
+        let (arguments, human_only, share_digest, require_digest_echo) = if share_args_key.is_some()
+        {
             crate::artifact_shares::prepare_share_approval(core, thread_id, request.arguments).await
         } else {
-            (request.arguments, false, None)
+            (request.arguments, false, None, false)
         };
         let text = format!(
             "{}\n{}",
             request.tool,
             serde_json::to_string_pretty(&arguments).unwrap_or_default()
         );
+        let required_digest = if require_digest_echo {
+            share_digest.clone()
+        } else {
+            None
+        };
         let allowed = self
-            .approval_inner(core, thread_id, &request.id, text, reason, human_only)
+            .approval_inner(
+                core,
+                thread_id,
+                &request.id,
+                text,
+                reason,
+                human_only,
+                required_digest,
+            )
             .await;
         if let Some(key) = share_args_key {
             let mut approvals = self.approvals.lock();
@@ -2798,8 +2827,8 @@ impl Agent {
         thread_id: &str,
         args_key: &str,
     ) -> Option<String> {
-        let current = self.epochs(thread_id);
         let mut approvals = self.approvals.lock();
+        let current = self.epochs(thread_id);
         approvals
             .share_digests
             .retain(|(tid, _), (ep, _)| tid != thread_id || *ep == current);
@@ -2892,7 +2921,7 @@ impl Agent {
         item_id: &str,
         initial_epochs: Epochs,
         answer: oneshot::Sender<bool>,
-        policy: (Option<ApprovalRule>, bool),
+        policy: (Option<ApprovalRule>, bool, Option<String>),
         turn: Option<(u64, Option<u64>)>,
     ) -> Option<u64> {
         let turn_epoch = turn.map(|(epoch, _)| epoch);
@@ -2931,10 +2960,11 @@ impl Agent {
         text: String,
         reason: Option<ApprovalRule>,
     ) -> bool {
-        self.approval_inner(core, thread_id, id, text, reason, false)
+        self.approval_inner(core, thread_id, id, text, reason, false, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn approval_inner(
         &self,
         core: &Core,
@@ -2943,6 +2973,7 @@ impl Agent {
         text: String,
         reason: Option<ApprovalRule>,
         human_only: bool,
+        required_share_digest: Option<String>,
     ) -> bool {
         if thread_id.is_empty() {
             return false;
@@ -2976,7 +3007,7 @@ impl Agent {
             &item_id,
             initial_epochs,
             answer,
-            (reason, human_only),
+            (reason, human_only, required_share_digest),
             turn,
         ) else {
             return false;
@@ -3208,6 +3239,11 @@ impl Agent {
     /// thread, which its claim answers as if it came first.
     fn resolve_all(&self, thread_id: &str, allow: bool) {
         let mut approvals = self.approvals.lock();
+        if !allow {
+            approvals
+                .share_digests
+                .retain(|(tid, _), _| tid != thread_id);
+        }
         let ids: Vec<String> = approvals
             .pending
             .iter()

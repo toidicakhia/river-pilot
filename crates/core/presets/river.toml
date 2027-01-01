@@ -148,6 +148,14 @@ minClientVersionHeader = "X-River-Min-Client-Version"
 [team]
 baseUrl = "https://services.river.ai/river-pilot/v1/team"
 
+# Public (`anyone_with_link`) static-snapshot artifact sharing for signed-in
+# accounts. Off by default and hidden fail-closed until `capabilitiesUrl`
+# advertises `publicSharing.enabled = true` for the account and US region.
+[publicShares]
+capabilitiesUrl = "https://services.river.ai/river-pilot/v1/shares/capabilities"
+baseUrl = "https://services.river.ai/river-pilot/v1/public-shares"
+publicViewOrigin = "https://view.riverusercontent.com"
+
 # The Gemini models that think at `xhigh` as well, in place of the efforts
 # the Interactions provider below takes: Google's thinking guide lists
 # `xhigh` for Neon, Helium, and Hydrogen

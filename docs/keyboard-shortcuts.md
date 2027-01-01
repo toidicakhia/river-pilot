@@ -73,7 +73,8 @@ host leaves out a Control chord whose Command form another action uses.
 | Action                 | Scope   | Default                         | What it does                                         |
 | ---------------------- | ------- | ------------------------------- | ---------------------------------------------------- |
 | `new_thread`           | app     | `cmd+n`                         | New thread                                           |
-| `new_thread_dialog`    | app     | `cmd+shift+n`                   | New thread with options                              |
+| `new_thread_dialog`    | app     | `cmd+alt+n`                     | New thread with options                              |
+| `new_window`           | app     | `cmd+shift+n`                   | New window                                           |
 | `import_sessions`      | app     | unbound                         | Import Claude Code or Codex sessions                 |
 | `new_debug_thread`     | app     | `cmd+shift+d`                   | New debug thread on this machine                     |
 | `command_palette`      | app     | `cmd+k`                         | Command palette                                      |

@@ -534,7 +534,8 @@ describe('owner-chat jump from BriefBar through App', () => {
       expect(localStorage.getItem(draftKey)).toBeNull();
 
       await act(async () => {
-        document.body.dispatchEvent(new MouseEvent('mouseup', { button: 3, bubbles: true }));
+        for (const type of ['mousedown', 'mouseup'])
+          document.body.dispatchEvent(new MouseEvent(type, { button: 3, bubbles: true }));
       });
     } finally {
       vi.useRealTimers();

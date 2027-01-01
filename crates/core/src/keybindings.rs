@@ -96,6 +96,7 @@ const CHORDS_ONLY_ACTIONS: &[&str] = &[
     "toggle_unread",
     "previous_tab",
     "next_tab",
+    "new_window",
 ];
 
 /// Yielding defaults added after clients started reading `chords` (so pre-change
@@ -106,8 +107,8 @@ const CHORDS_ONLY_ACTIONS: &[&str] = &[
 /// platform. Actions that older `chords` clients already mark `yields: true`
 /// (`search_tabs`, `toggle_unread`) stay in wire `chords` so older macOS clients
 /// do not fall back against lossy `Config::keys`. Drop once no supported desktop
-/// client predates `go_to_tab.yields`.
-const DEFERRED_YIELDING_ACTIONS: &[&str] = &["go_to_tab"];
+/// client predates `go_to_tab.yields` and `new_thread_dialog.yields`.
+const DEFERRED_YIELDING_ACTIONS: &[&str] = &["go_to_tab", "new_thread_dialog"];
 
 const NAMED_KEYS: &[&str] = &[
     "enter",
@@ -209,7 +210,10 @@ impl Keybindings {
             for (action, keys) in &self.bindings {
                 let scope = ACTIONS[action].scope;
                 let spelled = bindings.entry(action.clone()).or_default();
-                if CHORDS_ONLY_ACTIONS.contains(&action.as_str()) {
+                // A deferred default would take the chord of the override it gives way to.
+                if CHORDS_ONLY_ACTIONS.contains(&action.as_str())
+                    || self.deferred_chords.contains(action)
+                {
                     continue;
                 }
                 for chord in keys.iter().filter(|chord| control(chord) == ctrl) {

@@ -198,11 +198,12 @@ describe('Back and Forward', () => {
     const settings = $('[role="dialog"][aria-label="Settings"]');
     await settings.waitForDisplayed();
     await press('[');
-    await browser.execute(() =>
-      document.body.dispatchEvent(
-        new window.MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true }),
-      ),
-    );
+    await browser.execute(() => {
+      for (const type of ['mousedown', 'mouseup'])
+        document.body.dispatchEvent(
+          new window.MouseEvent(type, { button: 3, bubbles: true, cancelable: true }),
+        );
+    });
     await browser.keys('Escape');
     await settings.waitForExist({ reverse: true });
     await shows('D');

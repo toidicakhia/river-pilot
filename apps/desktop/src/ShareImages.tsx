@@ -243,8 +243,9 @@ export function PersonalPaths({ paths }: { paths: readonly string[] }) {
   return (
     <div className="share-paths" role="status">
       <p>
-        This document names {one ? 'a place' : `${paths.length} places`} on your computers. Anyone
-        who can open the link can read {one ? 'it' : 'them'}.
+        This document includes{' '}
+        {one ? 'a personal file path' : `${paths.length} personal file paths`}. Anyone who can open
+        the link can read {one ? 'it' : 'them'}.
       </p>
       <ul>
         {paths.map((path) => (

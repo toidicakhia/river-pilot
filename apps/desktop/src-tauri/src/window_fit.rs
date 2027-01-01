@@ -385,8 +385,10 @@ mod macos {
     }
 
     /// Returns the window from edge-to-edge full screen to its saved frame.
+    /// Only the main window goes edge to edge (`toggle_full_screen`), so
+    /// another that closes leaves it there.
     pub fn leave_edge_to_edge(window: &tauri::WebviewWindow) {
-        if !EDGE.swap(false, Ordering::Relaxed) {
+        if window.label() != crate::windows::MAIN || !EDGE.swap(false, Ordering::Relaxed) {
             return;
         }
         if let Err(error) = window.set_simple_fullscreen(false) {

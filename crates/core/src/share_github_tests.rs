@@ -622,6 +622,9 @@ async fn github_gist_audience_honesty_approval_payload_binary_refusal_and_privat
     assert_eq!(enriched["providerLabel"], GIST_PROVIDER_LABEL);
     assert_eq!(enriched["audienceKind"], "anyone_with_link");
     assert_eq!(enriched["audienceLabel"], "Anyone with the link");
+    // Only a public snapshot starts on Decline and is confirmed by its digest.
+    assert!(enriched.get("defaultDecline").is_none());
+    assert!(enriched.get("confirmActionLabel").is_none());
     assert!(
         !enriched["audienceLabel"]
             .as_str()

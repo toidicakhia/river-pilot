@@ -26,7 +26,10 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::util::SubscriberInitExt;
 
-use crate::platform::{TauriEvents, TauriPlatform};
+use crate::{
+    platform::{TauriEvents, TauriPlatform},
+    windows::{Opening, Windows},
+};
 
 /// The window's session with the daemon on this machine, which answers
 /// every request: for its own threads itself, for a peer's by forwarding.
@@ -99,10 +102,9 @@ fn exit_decision(quitting: bool, has_hub: bool, loaded: bool, code: Option<i32>)
 }
 
 struct StartupWindow {
-    ready: Mutex<bool>,
-    loaded: Mutex<bool>,
     started: std::time::Instant,
-    launch_path: Mutex<Option<PathBuf>>,
+    /// The folder to open once the backend starts, and the window opened for it.
+    launch_path: Mutex<Option<(PathBuf, Option<String>)>>,
     /// The backend's start, once it succeeded: a start that failed is tried
     /// again at the next ask, as after a deletion of local history that held
     /// the daemon up.
@@ -110,31 +112,35 @@ struct StartupWindow {
 }
 
 #[tauri::command]
-fn frontend_ready(app: tauri::AppHandle, dark: bool) -> Result<u64, String> {
+fn frontend_ready(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    dark: bool,
+) -> Result<u64, String> {
     let startup = app.state::<StartupWindow>();
-    *startup.loaded.lock() = false;
-    crate::frame_keys::set_listener_ready(false);
-    let mut ready = startup.ready.lock();
-    if *ready || app.try_state::<StartupFailed>().is_some() {
+    let windows = app.state::<Windows>();
+    windows.set_loaded(window.label(), false);
+    crate::frame_keys::set_listener_ready(window.label(), false);
+    if windows.is_revealed(window.label()) || app.try_state::<StartupFailed>().is_some() {
         return Ok(startup.started.elapsed().as_millis() as u64);
     }
-    let window = app
-        .get_webview_window("main")
-        .ok_or("Main window is missing")?;
     let shade = if dark { 28 } else { 255 };
     window
         .set_background_color(Some(tauri::window::Color(shade, shade, shade, 255)))
         .map_err(|error| format!("Setting startup window background: {error}"))?;
+    crate::windows::place(&window);
     window
         .show()
         .map_err(|error| format!("Showing startup window: {error}"))?;
-    *ready = true;
+    // A window manager may place a window as it appears, wherever it was put before.
+    crate::windows::place(&window);
+    windows.set_revealed(window.label());
     debug!(
         elapsed_ms = startup.started.elapsed().as_millis(),
         "startup UI committed; window revealed"
     );
-    drop(ready);
-    if !river_pilot_core::agent::hands_off() {
+    // Of the windows a launch opens, the one used last comes forward.
+    if !river_pilot_core::agent::hands_off() && windows.is_last(window.label()) {
         focus(&app);
     }
     Ok(startup.started.elapsed().as_millis() as u64)
@@ -202,9 +208,9 @@ async fn history_retry() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn frontend_loaded(app: tauri::AppHandle) {
+fn frontend_loaded(app: tauri::AppHandle, window: tauri::WebviewWindow) {
     let startup = app.state::<StartupWindow>();
-    *startup.loaded.lock() = true;
+    crate::windows::loaded(&app, window.label());
     debug!(
         elapsed_ms = startup.started.elapsed().as_millis(),
         "startup interface loaded"
@@ -276,10 +282,10 @@ fn initialize_state(app: &tauri::AppHandle) -> Result<()> {
     app.manage(Hub(client));
     app.manage(crate::update::Updates::default());
     app.manage(crate::simulator::Simulators::default());
-    if let Some(path) = startup.launch_path.lock().take() {
+    if let Some((path, label)) = startup.launch_path.lock().take() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            open_launch_project(&app, &path).await;
+            crate::windows::open_project(&app, &path, label).await;
         });
     }
     crate::update::start(app);
@@ -359,6 +365,24 @@ struct ResolvedInstance {
     default_product_name: String,
 }
 
+/// Whether `command` is what the installed window's starter links through on a
+/// Linux machine that runs the daemon as a service
+/// (`river_pilot_installer::linux_app::files`): the ordinary window of the
+/// ordinary profile, which a later launch hands over to like any other.
+fn starter_command(command: &str, home: Option<&Path>) -> bool {
+    let flavor = river_pilot_core::flavor::current().installer;
+    let Some(home) = home else {
+        return false;
+    };
+    let daemon = home
+        .join(".local/share")
+        .join(flavor.slug)
+        .join("daemon/current")
+        .join(flavor.daemon_name);
+    serde_json::from_str::<Vec<String>>(command)
+        .is_ok_and(|argv| argv == [daemon.to_string_lossy().as_ref(), "link"])
+}
+
 /// Detects whether this process runs from a renamed bundle/binary/AppImage and
 /// configures `RIVER_PILOT_INSTANCE_ID`, `RIVER_PILOT_INSTANCE_NAME`, and (when no explicit
 /// directory/hub override is set) `RIVER_PILOT_INSTANCE_HOME`.
@@ -385,7 +409,9 @@ unsafe fn resolve_and_apply_instance(
     let explicit_profile_opt_out = std::env::var_os("RIVER_PILOT_HOME").is_some()
         || std::env::var_os("RIVER_PILOT_DATA_DIR").is_some()
         || std::env::var_os("RIVER_PILOT_CONFIG_DIR").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("RIVER_PILOT_HUB_COMMAND").is_some_and(|v| !v.is_empty());
+        || std::env::var("RIVER_PILOT_HUB_COMMAND").is_ok_and(|command| {
+            !command.is_empty() && !starter_command(&command, std::env::home_dir().as_deref())
+        });
     let explicit_dir_override = std::env::var_os("RIVER_PILOT_HOME").is_some_and(|v| !v.is_empty())
         || std::env::var_os("RIVER_PILOT_DATA_DIR").is_some_and(|v| !v.is_empty())
         || std::env::var_os("RIVER_PILOT_CONFIG_DIR").is_some_and(|v| !v.is_empty())
@@ -493,34 +519,53 @@ fn handle_second_instance(app: &tauri::AppHandle, argv: Vec<String>, cwd: String
     }
     // The launch that found this window running already took only
     // a folder, a file or a link to hand over (`launch`).
-    let (path, link) = match river_pilot_core::app::launch(
+    let (path, link, new_window) = match river_pilot_core::app::launch(
         argv.get(1..).unwrap_or_default(),
         Some(Path::new(&cwd)),
     ) {
-        Launch::Window { project, link } => (project, link),
-        _ => (None, None),
+        Launch::Window {
+            project,
+            link,
+            new_window,
+        } => (project, link, new_window),
+        _ => (None, None, false),
+    };
+    // What else it asks for opens in the new window, once that has loaded.
+    let opened = if new_window {
+        crate::windows::open(app, None)
+    } else {
+        None
     };
     // A link opened while River Pilot runs, as Linux hands it over: a new
     // process with the link as its argument.
     if let Some(link) = link {
-        crate::links::open(app, &link);
+        match opened {
+            Some(label) => crate::links::remember_for(label, link),
+            None => crate::links::open(app, &link),
+        }
         return;
     }
     let Some(path) = path else {
-        focus(app);
+        // A new window comes forward itself, once it shows.
+        if !new_window {
+            focus(app);
+        }
         return;
     };
     if app.try_state::<Hub>().is_none() {
         if let Some(startup) = app.try_state::<StartupWindow>() {
-            *startup.launch_path.lock() = Some(path);
+            *startup.launch_path.lock() = Some((path, opened));
         }
         focus(app);
         return;
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        open_launch_project(&app, &path).await;
-        focus(&app);
+        let forward = opened.is_none();
+        crate::windows::open_project(&app, &path, opened).await;
+        if forward {
+            focus(&app);
+        }
     });
 }
 
@@ -534,6 +579,173 @@ pub(crate) async fn shutdown_isolated_daemon(app: &tauri::AppHandle) {
     }
     let _ = tokio::task::spawn_blocking(crate::hub::stop_owned_daemon).await;
     crate::single_instance::destroy(app);
+}
+
+/// What every window of the app is built with.
+struct WindowRecipe {
+    scripts: crate::browser::WindowScripts,
+    /// Where the windows keep their web storage, which they share.
+    data: PathBuf,
+    /// A renamed copy's name, in place of the configured title.
+    title: Option<String>,
+    #[cfg(target_os = "macos")]
+    store: Option<uuid::Uuid>,
+}
+
+/// Builds a window of the app, off screen until its interface has something to
+/// show (`frontend_ready`), with everything its web view needs of the system.
+/// On macOS it runs on the main thread.
+fn build_window(app: &tauri::AppHandle, opening: &Opening) -> Result<tauri::WebviewWindow> {
+    let recipe = app.state::<WindowRecipe>();
+    let background = river_pilot_core::agent::hands_off();
+    let mut config = app
+        .config()
+        .app
+        .windows
+        .first()
+        .context("tauri.conf.json configures no window")?
+        .clone();
+    config.label.clone_from(&opening.label);
+    let given = json!({
+        "label": opening.label,
+        "state": opening.state,
+        "promoted": opening.promoted,
+    });
+    let mut window = recipe
+        .scripts
+        .add(
+            tauri::WebviewWindowBuilder::from_config(app, &config)?
+                .focused(!background)
+                .focusable(!background)
+                .always_on_bottom(background)
+                .data_directory(recipe.data.clone())
+                .on_navigation(crate::page_preview::allow_main_navigation),
+        )
+        // `src/windowStorage.ts` reads it before the interface loads.
+        .initialization_script(format!("window.__RIVER_PILOT_WINDOW__ = {given};"));
+    if let Some(title) = &recipe.title {
+        window = window.title(title);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window = window.decorations(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        window = window
+            .initialization_script_for_all_frames(crate::page_preview::local_storage_shim_script());
+    }
+    #[cfg(target_os = "macos")]
+    let window = {
+        let config = crate::startup::webview_configuration(recipe.store)?;
+        if let Err(error) =
+            crate::page_preview::install_macos(&config, app.clone(), opening.label.clone())
+        {
+            error!(error = %format!("{error:#}"), "HTML preview links and selection quote unavailable");
+        }
+        window.with_webview_configuration(config)
+    };
+    let window = window.build()?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::startup::suppress_writing_tools_affordance(&window) {
+        error!(
+            error = %format!("{error:#}"),
+            "macOS Writing Tools affordance suppression unavailable"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::platform::sync_linux_webview_fonts(&window) {
+        error!(error = %format!("{error:#}"), "Linux webview font sync unavailable");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::linux_resize::install(&window) {
+        error!(error = %format!("{error:#}"), "Linux webview resize resync unavailable");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::pinch::forward(&window) {
+        error!(error = %format!("{error:#}"), "touchpad pinches magnify the window");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::file_drop::forward(&window) {
+        error!(error = %format!("{error:#}"), "Linux file drag-and-drop unavailable");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::page_preview::install_linux(&window) {
+        error!(error = %format!("{error:#}"), "HTML preview links and selection quote unavailable");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::file_dialog::install_linux_file_chooser(&window) {
+        error!(error = %format!("{error:#}"), "Linux portal file chooser unavailable");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    if let Err(error) = crate::frame_keys::forward(&window) {
+        error!(error = %format!("{error:#}"), "keys pressed in a preview go unheard");
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::swipe::forward(&window) {
+        error!(error = %format!("{error:#}"), "the Mac's swipe events go unheard");
+    }
+    #[cfg(target_os = "macos")]
+    if river_pilot_core::agent::test_mode() {
+        crate::startup::render_while_occluded(&window)?;
+    }
+    Ok(window)
+}
+
+/// Builds one more window of the running app (`windows::open`).
+pub(crate) fn open_window(app: &tauri::AppHandle, opening: Opening) {
+    let building = app.clone();
+    let build = move || {
+        let built = build_window(&building, &opening);
+        #[cfg(target_os = "macos")]
+        let built = built.and_then(|window| follow_edit_menu(&window));
+        if let Err(error) = built {
+            error!(error = %format!("{error:#}"), "opening a window");
+            crate::windows::failed(&building, &opening.label);
+        }
+    };
+    // WebKit's configuration is made on macOS's main thread; on Windows,
+    // building there would wait on itself.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = app.run_on_main_thread(build) {
+        error!(%error, "opening a window");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(build);
+    }
+}
+
+/// Lets go of what the app holds for a window that ends.
+pub(crate) fn forget_window(app: &tauri::AppHandle, label: &str) {
+    crate::frame_keys::set_listener_ready(label, false);
+    #[cfg(target_os = "macos")]
+    crate::swipe::forget(app, label);
+    #[cfg(target_os = "macos")]
+    if let Some(edit) = app.try_state::<EditMenu>() {
+        edit.forget(label);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(menus) = app.try_state::<WindowMenus>() {
+        menus.0.lock().remove(label);
+    }
+    let app = app.clone();
+    let label = label.to_owned();
+    tauri::async_runtime::spawn(async move {
+        if app.try_state::<crate::update::Updates>().is_some() {
+            crate::update::release_restart(&app, &label, None).await;
+        }
+    });
+}
+
+/// Has Edit → Undo follow `window` when it has the keyboard.
+#[cfg(target_os = "macos")]
+fn follow_edit_menu(window: &tauri::WebviewWindow) -> Result<()> {
+    if let Some(edit) = window.try_state::<EditMenu>() {
+        edit.follow(window.label(), window.ns_window()?);
+    }
+    Ok(())
 }
 
 pub fn run_with_context<F>(make_context: F) -> std::process::ExitCode
@@ -678,7 +890,12 @@ where
                 }
             };
         }
-        Launch::Window { project, link } => (project, link),
+        // A launch that finds no window running opens one, or those left open.
+        Launch::Window {
+            project,
+            link,
+            new_window: _,
+        } => (project, link),
         Launch::Help | Launch::Refused(_) => unreachable!("answered above"),
     };
     #[cfg(target_os = "macos")]
@@ -689,7 +906,7 @@ where
         crate::links::remember(&link);
     }
     let builder = tauri::Builder::default()
-        .manage(crate::browser::Pages::default())
+        .manage(crate::browser::AllPages::default())
         .manage(crate::page_preview::PagePreviews::default())
         .manage(crate::media_protocol::MediaStreams::default())
         .register_asynchronous_uri_scheme_protocol(
@@ -814,7 +1031,7 @@ where
             } else {
                 None
             };
-            app.state::<crate::browser::Pages>().configure(
+            app.state::<crate::browser::AllPages>().configure(
                 isolated_browser_dir,
                 instance_for_setup
                     .as_ref()
@@ -833,68 +1050,51 @@ where
             );
             #[cfg(target_os = "macos")]
             let edit = menu(app, app_display_name)?;
-            let background = river_pilot_core::agent::hands_off();
             let webview_data = root.join("webview");
             app.manage(crate::brief_pdf::WebviewData(webview_data.clone()));
-            let mut window = window_scripts.add(
-                tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-                    .focused(!background)
-                    .focusable(!background)
-                    .always_on_bottom(background)
-                    .data_directory(webview_data)
-                    .on_navigation(crate::page_preview::allow_main_navigation),
-            );
-            if let Some(instance) = &instance_for_setup {
-                window = window.title(&instance.display_name);
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                window = window.decorations(false);
-            }
-            #[cfg(target_os = "windows")]
-            {
-                window = window.initialization_script_for_all_frames(
-                    crate::page_preview::local_storage_shim_script(),
-                );
-            }
             app.manage(AppNotices::default());
             #[cfg(target_os = "macos")]
-            let window = {
-                let store = match &instance_for_setup {
-                    Some(instance) => {
-                        let id = river_pilot_core::instance::webview_store_uuid(&instance.id);
-                        info!(
-                            instance = %instance.id,
-                            webview_store = %id,
-                            "using deterministic isolated WKWebsiteDataStore for renamed instance"
-                        );
-                        Some(id)
-                    }
-                    None => {
-                        let path = root.join("webview-id");
-                        crate::startup::webview_id(&path)
-                            .inspect_err(|error| {
-                                error!(error = %format!("{error:#}"), "webview storage unavailable; using temporary web storage");
-                                let (bad, reason) = river_pilot_core::errors::diagnose(&path);
-                                app_notice(
-                                    app.handle(),
-                                    "River Pilot could not keep this window's storage",
-                                    &format!(
-                                        "{} {reason}. River Pilot uses temporary storage instead, so the window forgets its layout and drafts when it closes. Fix or move it, then restart River Pilot; the details are in the log.",
-                                        bad.display()
-                                    ),
-                                );
-                            })
-                            .ok()
-                    }
-                };
-                let config = crate::startup::webview_configuration(store)?;
-                if let Err(error) = crate::page_preview::install_macos(&config, app.handle().clone())
-                {
-                    error!(error = %format!("{error:#}"), "HTML preview links and selection quote unavailable");
+            let store = match &instance_for_setup {
+                Some(instance) => {
+                    let id = river_pilot_core::instance::webview_store_uuid(&instance.id);
+                    info!(
+                        instance = %instance.id,
+                        webview_store = %id,
+                        "using deterministic isolated WKWebsiteDataStore for renamed instance"
+                    );
+                    Some(id)
                 }
-                window.with_webview_configuration(config)
+                None => {
+                    let path = root.join("webview-id");
+                    crate::startup::webview_id(&path)
+                        .inspect_err(|error| {
+                            error!(error = %format!("{error:#}"), "webview storage unavailable; using temporary web storage");
+                            let (bad, reason) = river_pilot_core::errors::diagnose(&path);
+                            app_notice(
+                                app.handle(),
+                                "River Pilot could not keep this window's storage",
+                                &format!(
+                                    "{} {reason}. River Pilot uses temporary storage instead, so the window forgets its layout and drafts when it closes. Fix or move it, then restart River Pilot; the details are in the log.",
+                                    bad.display()
+                                ),
+                            );
+                        })
+                        .ok()
+                }
             };
+            app.manage(WindowRecipe {
+                scripts: window_scripts,
+                data: webview_data,
+                title: instance_for_setup
+                    .as_ref()
+                    .map(|instance| instance.display_name.clone()),
+                #[cfg(target_os = "macos")]
+                store,
+            });
+            let (windows, openings) = Windows::restore(&root);
+            app.manage(windows);
+            #[cfg(target_os = "macos")]
+            app.manage(WindowMenus::default());
             let compose = Arc::new(
                 river_pilot_core::compose::Compose::open(&root)
                     .context("Opening the composer drafts and outbox")?,
@@ -905,66 +1105,40 @@ where
             #[cfg(target_os = "linux")]
             app.manage(crate::file_drop::DroppedFiles::default());
             app.manage(StartupWindow {
-                ready: Mutex::new(false),
-                loaded: Mutex::new(false),
                 started,
-                launch_path: Mutex::new(launch_path),
+                launch_path: Mutex::new(launch_path.map(|path| (path, None))),
                 initialized: tokio::sync::OnceCell::new(),
             });
-            let window = window.build()?;
-            #[cfg(target_os = "macos")]
-            app.manage(EditMenu::new(edit, window.ns_window()?));
-            #[cfg(target_os = "macos")]
-            if let Err(error) = crate::startup::suppress_writing_tools_affordance(&window) {
-                error!(
-                    error = %format!("{error:#}"),
-                    "macOS Writing Tools affordance suppression unavailable"
-                );
+            for (index, opening) in openings.iter().enumerate() {
+                let window = match build_window(app.handle(), opening) {
+                    Ok(window) => window,
+                    // The first is the one a launch cannot do without.
+                    Err(error) if index == 0 => return Err(error),
+                    Err(error) => {
+                        error!(error = %format!("{error:#}"), "opening a window left open");
+                        crate::windows::failed(app.handle(), &opening.label);
+                        continue;
+                    }
+                };
+                #[cfg(target_os = "macos")]
+                if index == 0 {
+                    app.manage(EditMenu::new(edit.clone(), window.ns_window()?));
+                    crate::window_fit::install(&window)?;
+                    if river_pilot_core::agent::test_mode() {
+                        crate::startup::prevent_app_nap(c"River Pilot desktop test run", true);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                follow_edit_menu(&window)?;
+                #[cfg(not(target_os = "macos"))]
+                let _ = window;
             }
-            #[cfg(target_os = "linux")]
-            if let Err(error) = crate::platform::sync_linux_webview_fonts(&window) {
-                error!(error = %format!("{error:#}"), "Linux webview font sync unavailable");
-            }
-            #[cfg(target_os = "linux")]
-            if let Err(error) = crate::linux_resize::install(&window) {
-                error!(error = %format!("{error:#}"), "Linux webview resize resync unavailable");
-            }
-            #[cfg(target_os = "linux")]
-            if let Err(error) = crate::pinch::forward(&window) {
-                error!(error = %format!("{error:#}"), "touchpad pinches magnify the window");
-            }
-            #[cfg(target_os = "linux")]
-            if let Err(error) = crate::file_drop::forward(&window) {
-                error!(error = %format!("{error:#}"), "Linux file drag-and-drop unavailable");
-            }
-            #[cfg(target_os = "linux")]
-            if let Err(error) = crate::page_preview::install_linux(&window) {
-                error!(error = %format!("{error:#}"), "HTML preview links and selection quote unavailable");
-            }
-            #[cfg(target_os = "linux")]
-            if let Err(error) = crate::file_dialog::install_linux_file_chooser(&window) {
-                error!(error = %format!("{error:#}"), "Linux portal file chooser unavailable");
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            if let Err(error) = crate::frame_keys::forward(&window) {
-                error!(error = %format!("{error:#}"), "keys pressed in a preview go unheard");
-            }
-            #[cfg(target_os = "macos")]
-            crate::window_fit::install(&window)?;
-            #[cfg(target_os = "macos")]
-            if river_pilot_core::agent::test_mode() {
-                crate::startup::render_while_occluded(&window)?;
-                crate::startup::prevent_app_nap(c"River Pilot desktop test run", true);
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = window;
             let startup_window = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 let handle = startup_window.clone();
                 if let Err(error) = startup_window.run_on_main_thread(move || {
-                    let startup = handle.state::<StartupWindow>();
-                    if !*startup.ready.lock() && handle.try_state::<StartupFailed>().is_none() {
+                    if !handle.state::<Windows>().any_revealed() && handle.try_state::<StartupFailed>().is_none() {
                         startup_failed(&handle, "The interface did not finish loading within 15 seconds. Check the application logs for frontend or connection errors.".to_owned());
                     }
                 }) {
@@ -992,6 +1166,14 @@ where
             set_next_message_prefetch,
             pull,
             frontend_ready,
+            crate::windows::new_window,
+            crate::windows::window_keep,
+            crate::windows::window_forgets,
+            crate::windows::window_close_heard,
+            crate::windows::window_closed,
+            crate::windows::window_labels,
+            crate::windows::window_saved,
+            crate::windows::window_save_heard,
             take_notification_target,
             app_notices,
             crate::links::take_link,
@@ -1164,9 +1346,13 @@ where
         })
         .on_window_event(|window, event| match event {
             _ if window.app_handle().try_state::<StartupFailed>().is_some() => {},
-            // A browser tab owns its own window, but shares the app's Edit menu.
-            #[cfg(target_os = "macos")]
-            tauri::WindowEvent::Focused(_) if crate::browser::is_page(window.label()) => {
+            // A browser tab's page is a window of its own, but with the keyboard in it the
+            // app window it is over is the one in use, and the Edit menu is the app's.
+            tauri::WindowEvent::Focused(focused) if crate::browser::is_page(window.label()) => {
+                if *focused {
+                    crate::windows::focused(window.app_handle(), window.label());
+                }
+                #[cfg(target_os = "macos")]
                 refresh_edit_menu(window.app_handle(), None);
             }
             _ if crate::browser::is_page(window.label()) => {},
@@ -1177,21 +1363,29 @@ where
                 if !should_hide_on_close(quitting) {
                     return;
                 }
+                if crate::windows::others_visible(window.app_handle(), window.label()) {
+                    #[cfg(target_os = "macos")]
+                    if let Some(window) = window.app_handle().get_webview_window(window.label()) {
+                        crate::window_fit::leave_edge_to_edge(&window);
+                    }
+                    crate::windows::close(window.app_handle(), window.label());
+                    return;
+                }
                 #[cfg(not(target_os = "macos"))]
                 {
                     let loaded = window
                         .app_handle()
-                        .try_state::<StartupWindow>()
-                        .is_some_and(|startup| *startup.loaded.lock());
+                        .try_state::<Windows>()
+                        .is_some_and(|windows| windows.is_loaded(window.label()));
                     if should_quit_unloaded_on_close(quitting, loaded) {
                         let handle = window.app_handle().clone();
                         tauri::async_runtime::spawn(async move {
-                            quit(handle).await;
+                            quit_app(&handle).await;
                         });
                         return;
                     }
                 }
-                crate::browser::set_main_hidden(window.app_handle(), true);
+                crate::browser::set_hidden(window.app_handle(), window.label(), true);
                 // A hidden window must not keep the menu bar and Dock hidden.
                 #[cfg(target_os = "macos")]
                 if let Some(window) = window.app_handle().get_webview_window(window.label()) {
@@ -1201,21 +1395,32 @@ where
                     error!(%err, "hiding window");
                 }
             }
-            #[cfg(target_os = "macos")]
             tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                crate::windows::moved(window.app_handle(), window.label());
+                #[cfg(target_os = "macos")]
                 if let Some(window) = window.app_handle().get_webview_window(window.label()) {
                     crate::window_fit::fit_window_corners(&window);
                 }
             }
             tauri::WindowEvent::Focused(focused) => {
                 if *focused {
-                    crate::browser::set_main_hidden(window.app_handle(), false);
+                    crate::browser::set_hidden(window.app_handle(), window.label(), false);
+                    crate::windows::focused(window.app_handle(), window.label());
                 }
                 #[cfg(target_os = "macos")]
                 refresh_edit_menu(window.app_handle(), None);
-                crate::window_events::focused(window.app_handle(), *focused);
+                let focused =
+                    crate::window_events::focused(window.app_handle(), window.label(), *focused);
                 if let Some(hub) = window.app_handle().try_state::<Hub>() {
-                    hub.0.focused(*focused);
+                    hub.0.focused(focused);
+                }
+            }
+            // One that closed with the keyboard does not say it lost it.
+            tauri::WindowEvent::Destroyed => {
+                let focused =
+                    crate::window_events::focused(window.app_handle(), window.label(), false);
+                if let Some(hub) = window.app_handle().try_state::<Hub>() {
+                    hub.0.focused(focused);
                 }
             }
             _ => {}
@@ -1246,7 +1451,7 @@ where
                 let app = quitting.clone();
                 tauri::async_runtime::spawn(async move {
                     crate::update::forget_launch(&app).await;
-                    quit(app).await;
+                    quit_app(&app).await;
                 });
             },
         );
@@ -1308,8 +1513,8 @@ where
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
             let has_hub = handle.try_state::<Hub>().is_some();
             let loaded = handle
-                .try_state::<StartupWindow>()
-                .is_some_and(|startup| *startup.loaded.lock());
+                .try_state::<Windows>()
+                .is_some_and(|windows| windows.any_loaded());
             match exit_decision(is_quitting(handle), has_hub, loaded, code) {
                 ExitDecision::Allow => {}
                 ExitDecision::HoldForTeardown => {
@@ -1317,7 +1522,7 @@ where
                 }
                 ExitDecision::PromptWindow => {
                     api.prevent_exit();
-                    let _ = handle.emit("river-pilot-quit", ());
+                    crate::windows::tell_active(handle, "river-pilot-quit", ());
                 }
             }
             return;
@@ -1341,34 +1546,18 @@ async fn retired_shared_profiles() -> Vec<crate::retired_shared_profiles::Retire
         .unwrap_or_default()
 }
 
-async fn open_launch_project(app: &tauri::AppHandle, path: &Path) {
-    let result = app
-        .state::<Hub>()
-        .0
-        .request(Request::Backend {
-            method: "open_project".to_owned(),
-            params: json!({"path": path}),
-        })
-        .await;
-    if let Err(error) = result {
-        error!(path = %path.display(), error = %format!("{error:#}"), "opening the launch project");
-    }
-}
-
 /// Brings the window forward and asks it to start a new thread: the tray's
 /// and the Dock menu's New Thread.
 pub(crate) fn new_thread(app: &tauri::AppHandle) {
     focus(app);
-    if let Err(error) = app.emit("river-pilot-file-action", "new-thread") {
-        error!(%error, "emitting New Thread");
-    }
+    crate::windows::tell_active(app, "river-pilot-file-action", "new-thread");
 }
 
 pub(crate) fn focus(app: &tauri::AppHandle) {
     if app.try_state::<StartupFailed>().is_some()
         || !app
-            .try_state::<StartupWindow>()
-            .is_some_and(|startup| *startup.ready.lock())
+            .try_state::<Windows>()
+            .is_some_and(|windows| windows.any_revealed())
     {
         return;
     }
@@ -1376,7 +1565,7 @@ pub(crate) fn focus(app: &tauri::AppHandle) {
         error!("refusing to take focus: this instance runs hands-off (test or background)");
         return;
     }
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = crate::windows::active(app) {
         #[cfg(target_os = "macos")]
         let _ = app.show();
         #[cfg(target_os = "linux")]
@@ -1414,7 +1603,7 @@ pub(crate) fn focus(app: &tauri::AppHandle) {
             let _ = window.show();
             let _ = window.set_focus();
         }
-        crate::browser::set_main_hidden(app, false);
+        crate::browser::set_hidden(app, window.label(), false);
     }
 }
 
@@ -1429,10 +1618,15 @@ pub(crate) fn open_notification(app: &tauri::AppHandle, target: &str) {
     if !remember_notification(target) {
         return;
     }
-    focus(app);
-    if let Err(error) = app.emit("river-pilot-open-notification", ()) {
-        error!(%error, "announcing a clicked notification");
+    if let Some(target) = CLICKED
+        .lock()
+        .as_ref()
+        .map(|target| target.thread_id.clone())
+    {
+        crate::windows::prefer(app, &target);
     }
+    focus(app);
+    crate::windows::tell_active(app, "river-pilot-open-notification", ());
 }
 
 /// Keeps a clicked notification's target for the window to take; false
@@ -1519,6 +1713,50 @@ fn set_menu_keys(
     }
 }
 
+/// What each window last said the Go and Thread menus hold for it. The menu bar
+/// is the app's, and shows them for the window with the keyboard.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct WindowMenus(Mutex<BTreeMap<String, WindowMenu>>);
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Default)]
+struct WindowMenu {
+    history: [bool; 2],
+    thread: Vec<ThreadMenuItem>,
+}
+
+/// Has the menu bar show the menus of the window labelled `label`.
+#[cfg(target_os = "macos")]
+pub(crate) fn show_menus(app: &tauri::AppHandle, label: &str) {
+    let menu = app
+        .state::<WindowMenus>()
+        .0
+        .lock()
+        .get(label)
+        .cloned()
+        .unwrap_or_default();
+    let handle = app.clone();
+    let shown = app.run_on_main_thread(move || {
+        if let Err(error) =
+            show_history(&handle, menu.history).and_then(|()| show_thread(&handle, &menu.thread))
+        {
+            error!(error, "showing a window's menus");
+        }
+    });
+    if let Err(error) = shown {
+        error!(%error, "showing a window's menus");
+    }
+}
+
+/// Changes what `window` said its menus hold; whether the menu bar shows them.
+#[cfg(target_os = "macos")]
+fn keep_menu(window: &tauri::WebviewWindow, change: impl FnOnce(&mut WindowMenu)) -> bool {
+    let menus = window.state::<WindowMenus>();
+    change(menus.0.lock().entry(window.label().to_owned()).or_default());
+    window.state::<Windows>().is_last(window.label())
+}
+
 /// The Go menu's Back and Forward.
 #[cfg(target_os = "macos")]
 struct HistoryMenu([MenuItem<tauri::Wry>; 2]);
@@ -1526,11 +1764,25 @@ struct HistoryMenu([MenuItem<tauri::Wry>; 2]);
 /// Greys the Go menu's Back and Forward where there is no place to go to.
 #[cfg(target_os = "macos")]
 #[tauri::command]
-fn set_history_menu(app: tauri::AppHandle, back: bool, forward: bool) -> Result<(), String> {
+fn set_history_menu(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    back: bool,
+    forward: bool,
+) -> Result<(), String> {
+    if keep_menu(&window, |menu| menu.history = [back, forward]) {
+        show_history(&app, [back, forward])
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn show_history(app: &tauri::AppHandle, enabled: [bool; 2]) -> Result<(), String> {
     let Some(menu) = app.try_state::<HistoryMenu>() else {
         return Ok(());
     };
-    for (item, enabled) in menu.0.iter().zip([back, forward]) {
+    for (item, enabled) in menu.0.iter().zip(enabled) {
         item.set_enabled(enabled)
             .map_err(|error| format!("Setting the Go menu's Back and Forward: {error:#}"))?;
     }
@@ -1542,8 +1794,8 @@ fn set_history_menu(app: tauri::AppHandle, back: bool, forward: bool) -> Result<
 fn set_history_menu() {}
 
 #[tauri::command]
-fn set_frame_keys_ready(ready: bool) {
-    crate::frame_keys::set_listener_ready(ready);
+fn set_frame_keys_ready(window: tauri::WebviewWindow, ready: bool) {
+    crate::frame_keys::set_listener_ready(window.label(), ready);
 }
 
 /// On Linux and Windows, River Pilot draws its menu bar in the window rather than
@@ -1560,9 +1812,16 @@ fn set_menu_keys(bindings: BTreeMap<String, Vec<String>>) -> Result<(), String> 
 #[cfg(target_os = "macos")]
 pub struct EditMenu<R: tauri::Runtime = tauri::Wry> {
     menu: Submenu<R>,
-    // Identity only, never dereferenced. Closing the main window hides it.
-    main: usize,
-    available: AtomicBool,
+    windows: Mutex<Vec<UndoWindow>>,
+}
+
+/// An app window, and whether its document has a thread move to undo.
+#[cfg(target_os = "macos")]
+struct UndoWindow {
+    label: String,
+    // Identity only, never dereferenced.
+    window: usize,
+    available: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -1570,25 +1829,53 @@ impl<R: tauri::Runtime> EditMenu<R> {
     pub fn new(menu: Submenu<R>, main: *const std::ffi::c_void) -> Self {
         Self {
             menu,
-            main: main.addr(),
-            available: AtomicBool::new(false),
+            windows: Mutex::new(vec![UndoWindow {
+                label: crate::windows::MAIN.to_owned(),
+                window: main.addr(),
+                available: false,
+            }]),
         }
     }
 
-    fn owns_undo(&self) -> bool {
-        self.available.load(Ordering::Relaxed)
-            && objc2::MainThreadMarker::new()
-                .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow())
-                .is_some_and(|key| objc2::rc::Retained::as_ptr(&key).addr() == self.main)
+    /// Follows the app window labelled `label` too.
+    pub fn follow(&self, label: &str, window: *const std::ffi::c_void) {
+        let mut windows = self.windows.lock();
+        if !windows.iter().any(|known| known.label == label) {
+            windows.push(UndoWindow {
+                label: label.to_owned(),
+                window: window.addr(),
+                available: false,
+            });
+        }
     }
 
-    /// Only a message from the main webview changes availability. On focus
-    /// transitions keep that choice and change who owns ⌘Z synchronously.
-    pub fn update(&self, available: Option<bool>) -> tauri::Result<()> {
-        if let Some(available) = available {
-            self.available.store(available, Ordering::Relaxed);
+    pub fn forget(&self, label: &str) {
+        self.windows.lock().retain(|known| known.label != label);
+    }
+
+    /// The window with the keyboard, if its document has a move to undo.
+    fn undo_in(&self) -> Option<String> {
+        let key = objc2::MainThreadMarker::new()
+            .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow())?;
+        let key = objc2::rc::Retained::as_ptr(&key).addr();
+        self.windows
+            .lock()
+            .iter()
+            .find(|known| known.window == key && known.available)
+            .map(|known| known.label.clone())
+    }
+
+    /// Only a message from a window's own webview changes its availability. On
+    /// focus transitions keep that choice and change who owns ⌘Z synchronously.
+    pub fn update(&self, available: Option<(&str, bool)>) -> tauri::Result<()> {
+        if let Some((label, available)) = available {
+            for known in self.windows.lock().iter_mut() {
+                if known.label == label {
+                    known.available = available;
+                }
+            }
         }
-        let enabled = self.owns_undo();
+        let enabled = self.undo_in().is_some();
         let menu = &self.menu;
         if menu.get("undo-placement").is_some() != enabled {
             if enabled {
@@ -1605,11 +1892,12 @@ impl<R: tauri::Runtime> EditMenu<R> {
     }
 
     pub fn dispatch(&self) -> tauri::Result<()> {
-        if self.owns_undo() {
-            return self
-                .menu
-                .app_handle()
-                .emit_to("main", "river-pilot-undo-placement", ());
+        if let Some(window) = self.undo_in() {
+            return self.menu.app_handle().emit_to(
+                window.as_str(),
+                "river-pilot-undo-placement",
+                (),
+            );
         }
         // Tauri queues menu events. If ownership changed meanwhile, use the
         // same nil-target action as the predefined item, never the main DOM.
@@ -1625,7 +1913,7 @@ impl<R: tauri::Runtime> EditMenu<R> {
 }
 
 #[cfg(target_os = "macos")]
-fn refresh_edit_menu(app: &tauri::AppHandle, available: Option<bool>) {
+fn refresh_edit_menu(app: &tauri::AppHandle, available: Option<(&str, bool)>) {
     if let Some(edit) = app.try_state::<EditMenu>()
         && let Err(err) = edit.update(available)
     {
@@ -1635,9 +1923,15 @@ fn refresh_edit_menu(app: &tauri::AppHandle, available: Option<bool>) {
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-fn set_placement_undo(app: tauri::AppHandle, enabled: bool) -> tauri::Result<()> {
+fn set_placement_undo(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> tauri::Result<()> {
     let handle = app.clone();
-    app.run_on_main_thread(move || refresh_edit_menu(&handle, Some(enabled)))
+    app.run_on_main_thread(move || {
+        refresh_edit_menu(&handle, Some((window.label(), enabled)));
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1651,7 +1945,7 @@ struct ThreadMenu(Submenu<tauri::Wry>);
 
 /// One action of the Thread menu, as the window's thread menu lists it.
 #[cfg(target_os = "macos")]
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct ThreadMenuItem {
     id: String,
     label: String,
@@ -1677,11 +1971,24 @@ const DEBUG_ITEM: &str = "debug:";
 /// no thread is on screen.
 #[cfg(target_os = "macos")]
 #[tauri::command]
-fn set_thread_menu(app: tauri::AppHandle, items: Vec<ThreadMenuItem>) -> Result<(), String> {
+fn set_thread_menu(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    items: Vec<ThreadMenuItem>,
+) -> Result<(), String> {
+    if keep_menu(&window, |menu| menu.thread.clone_from(&items)) {
+        show_thread(&app, &items)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn show_thread(app: &tauri::AppHandle, items: &[ThreadMenuItem]) -> Result<(), String> {
     let Some(menu) = app.try_state::<ThreadMenu>() else {
         return Ok(());
     };
-    fill_thread_menu(&app, &menu.0, &items)
+    fill_thread_menu(app, &menu.0, items)
         .map_err(|error| format!("Setting the Thread menu: {error:#}"))
 }
 
@@ -1720,14 +2027,11 @@ fn windows_edit_command_payload(command: &str) -> Option<String> {
 /// header Edit menu without relying on DOM clipboard permissions.
 #[cfg(target_os = "linux")]
 #[tauri::command]
-fn execute_edit_command(app: tauri::AppHandle, command: String) -> Result<(), String> {
+fn execute_edit_command(window: tauri::WebviewWindow, command: String) -> Result<(), String> {
     use webkit2gtk::WebViewExt;
 
     let webkit_command = edit_command_name(&command)
         .ok_or_else(|| format!("Unsupported edit command: {command}"))?;
-    let window = app
-        .get_webview_window("main")
-        .ok_or("Main window is missing")?;
     window
         .with_webview(move |webview| {
             webview.inner().execute_editing_command(webkit_command);
@@ -1740,15 +2044,12 @@ fn execute_edit_command(app: tauri::AppHandle, command: String) -> Result<(), St
 /// avoiding `document.execCommand('paste')` blocks and global `SendInput`.
 #[cfg(target_os = "windows")]
 #[tauri::command]
-fn execute_edit_command(app: tauri::AppHandle, command: String) -> Result<(), String> {
+fn execute_edit_command(window: tauri::WebviewWindow, command: String) -> Result<(), String> {
     use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
     use windows_core::{HSTRING, w};
 
     let payload = windows_edit_command_payload(&command)
         .ok_or_else(|| format!("Unsupported edit command: {command}"))?;
-    let window = app
-        .get_webview_window("main")
-        .ok_or("Main window is missing")?;
     let command_for_log = command.clone();
     window
         .with_webview(move |webview| {
@@ -1886,6 +2187,7 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<Submenu<tauri::Wry>>
     let file = SubmenuBuilder::new(app, "File")
         .item(&new_thread)
         .item(&new_thread_dialog)
+        .item(&key("new_window", "New Window")?)
         .item(&import_sessions)
         .separator()
         .item(&open)
@@ -2002,32 +2304,28 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<Submenu<tauri::Wry>>
             }
         }
         "settings" => {
-            let _ = app.emit("river-pilot-open-settings", ());
+            crate::windows::tell_active(app, "river-pilot-open-settings", ());
         }
         "check-update" => {
-            let _ = app.emit("river-pilot-check-update", ());
+            crate::windows::tell_active(app, "river-pilot-check-update", ());
         }
         action @ ("refresh-thread" | "refresh-all") => {
-            if let Err(error) = app.emit("river-pilot-refresh", action) {
-                error!(%error, action, "emitting refresh menu action");
+            crate::windows::tell_active(app, "river-pilot-refresh", action);
+        }
+        "reload-window" => {
+            if let Some(window) = crate::windows::active(app) {
+                ask_window_to_reload(app, window.label());
             }
         }
-        "reload-window" => ask_window_to_reload(app),
         action @ ("stop-all" | "resume-all") => {
-            if let Err(error) = app.emit("river-pilot-stop-all", action) {
-                error!(%error, action, "emitting stop-all menu action");
-            }
+            crate::windows::tell_active(app, "river-pilot-stop-all", action);
         }
         "all-work" => {
-            if let Err(error) = app.emit("river-pilot-all-work", ()) {
-                error!(%error, "emitting All Work menu action");
-            }
+            crate::windows::tell_active(app, "river-pilot-all-work", ());
         }
         action @ ("new-thread" | "new-thread-dialog" | "import-sessions" | "open"
         | "quick-open" | "save" | "close") => {
-            if let Err(error) = app.emit("river-pilot-file-action", action) {
-                error!(%error, action, "emitting File menu action");
-            }
+            crate::windows::tell_active(app, "river-pilot-file-action", action);
         }
         id => {
             let (event, payload) = if let Some(action) = id.strip_prefix(THREAD_ITEM) {
@@ -2041,9 +2339,7 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<Submenu<tauri::Wry>>
             } else {
                 return;
             };
-            if let Err(error) = app.emit(event, payload) {
-                error!(%error, event, payload, "emitting a menu action");
-            }
+            crate::windows::tell_active(app, event, payload);
         }
     });
     Ok(edit)
@@ -2085,8 +2381,26 @@ async fn views(hub: tauri::State<'_, Hub>) -> Result<Value, String> {
 
 /// The interface holds rows through `after`; the log streams from there.
 #[tauri::command]
-fn tail_from(hub: tauri::State<'_, Hub>, after: i64, generation: String) {
-    hub.0.tail_from(Seq(after), generation);
+fn tail_from(
+    window: tauri::WebviewWindow,
+    windows: tauri::State<'_, Windows>,
+    hub: tauri::State<'_, Hub>,
+    after: i64,
+    read: Option<i64>,
+    generation: String,
+    again: Option<bool>,
+) -> bool {
+    // The windows share one stream. Moved on to where a new window's rows end,
+    // it would pass over rows the others have not had, so this one joins it
+    // where it is, reading its rows again (`false`) if it has gone past them.
+    if windows.joins_tail(window.label()) {
+        let read = Seq(read.unwrap_or(after));
+        hub.0
+            .join_tail(Seq(after), read, generation, again.unwrap_or(false))
+    } else {
+        hub.0.tail_from(Seq(after), generation);
+        true
+    }
 }
 
 #[tauri::command]
@@ -2603,27 +2917,32 @@ async fn set_update_channel(
 #[tauri::command]
 async fn restart_drain(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     id: u64,
     build_id: String,
     channel: crate::update::Channel,
 ) -> Result<u64, String> {
-    crate::update::restart_drain(&app, id, &build_id, channel)
+    crate::update::restart_drain(&app, window.label(), id, &build_id, channel)
         .await
         .map_err(|error| format!("{error:#}"))
 }
 
 /// The restart sequence's waiting step (`update::restart_turns`).
 #[tauri::command]
-async fn restart_turns(app: tauri::AppHandle, id: u64) -> Result<u64, String> {
-    crate::update::restart_turns(&app, id)
+async fn restart_turns(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    id: u64,
+) -> Result<u64, String> {
+    crate::update::restart_turns(&app, window.label(), id)
         .await
         .map_err(|error| format!("{error:#}"))
 }
 
 /// Leaves the restart sequence (`update::release_restart`).
 #[tauri::command]
-async fn release_restart(app: tauri::AppHandle, id: Option<u64>) {
-    crate::update::release_restart(&app, id).await;
+async fn release_restart(app: tauri::AppHandle, window: tauri::WebviewWindow, id: Option<u64>) {
+    crate::update::release_restart(&app, window.label(), id).await;
 }
 
 /// Restarts into the reviewed build; with `sequence`, as the restart
@@ -2631,6 +2950,7 @@ async fn release_restart(app: tauri::AppHandle, id: Option<u64>) {
 #[tauri::command]
 async fn install_update(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     build_id: String,
     channel: crate::update::Channel,
     sequence: Option<u64>,
@@ -2640,8 +2960,13 @@ async fn install_update(
         .track(crate::usage::UsageEvent::UpdateAction {
             action: crate::usage::UpdateAction::Install,
         });
+    // The window that asks has saved its own.
+    crate::windows::save_others(&app, window.label())
+        .await
+        .map_err(|error| format!("{error:#}"))?;
     crate::update::install(
         &app,
+        window.label(),
         &build_id,
         channel,
         sequence,
@@ -2684,9 +3009,16 @@ fn open_config() -> Result<(), String> {
 async fn act(
     action: Action,
     command: Option<river_pilot_core::receipts::Command>,
+    window: tauri::WebviewWindow,
+    windows: tauri::State<'_, Windows>,
     hub: tauri::State<'_, Hub>,
     usage: tauri::State<'_, crate::usage::Usage>,
 ) -> Result<Value, String> {
+    if let Action::SelectThread { id } = &action
+        && !windows.selects(window.label(), id.clone())
+    {
+        return Ok(Value::Null);
+    }
     // What kind of action, never what was asked or of which thread.
     if let Some(event) = crate::usage::UsageEvent::of_action(&action) {
         usage.track(event);
@@ -2995,22 +3327,50 @@ async fn watch_document(
     cwd: String,
     host: Option<String>,
     token: String,
+    window: tauri::WebviewWindow,
+    windows: tauri::State<'_, Windows>,
     hub: tauri::State<'_, Hub>,
 ) -> Result<Value, String> {
-    handle(
+    if !windows.watches(window.label(), &token) {
+        return Err("This window is closed".to_owned());
+    }
+    let watched = handle(
         &hub,
         Request::WatchDocument {
             path,
             cwd,
             host,
-            token,
+            token: token.clone(),
         },
     )
-    .await
+    .await;
+    if watched.is_err() {
+        windows.unwatches(&token);
+    } else if !windows.is_watching(&token) {
+        // The window closed, or let go of the file, before the daemon had it.
+        unwatch(window.app_handle(), token);
+    }
+    watched
+}
+
+/// Has the daemon stop watching a file for a window that is gone.
+pub(crate) fn unwatch(app: &tauri::AppHandle, token: String) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let unwatched = handle(&app.state::<Hub>(), Request::UnwatchDocument { token }).await;
+        if let Err(error) = unwatched {
+            warn!(%error, "releasing the file a closed window showed");
+        }
+    });
 }
 
 #[tauri::command]
-async fn unwatch_document(token: String, hub: tauri::State<'_, Hub>) -> Result<Value, String> {
+async fn unwatch_document(
+    token: String,
+    windows: tauri::State<'_, Windows>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    windows.unwatches(&token);
     handle(&hub, Request::UnwatchDocument { token }).await
 }
 
@@ -3096,12 +3456,16 @@ async fn copy_image(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> 
         .map_err(|error| format!("Copying the image to the clipboard: {error}"))
 }
 
-/// Asks where to save a file named `name`, starting in Downloads. `None`
-/// when the user cancels.
-async fn save_destination(app: &tauri::AppHandle, name: &str) -> Result<Option<PathBuf>, String> {
+/// Asks over `window`, the one that saves it, where to save a file named
+/// `name`, starting in Downloads. `None` when the user cancels.
+async fn save_destination(
+    window: &tauri::WebviewWindow,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let app = window.app_handle();
     #[cfg(target_os = "linux")]
     {
-        crate::file_dialog::save_file(app, name, app.path().download_dir().ok()).await
+        crate::file_dialog::save_file(window, name, app.path().download_dir().ok()).await
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3110,9 +3474,7 @@ async fn save_destination(app: &tauri::AppHandle, name: &str) -> Result<Option<P
         if let Ok(downloads) = app.path().download_dir() {
             dialog = dialog.set_directory(downloads);
         }
-        if let Some(window) = app.get_webview_window("main") {
-            dialog = dialog.set_parent(&window);
-        }
+        dialog = dialog.set_parent(window);
         dialog.save_file(move |path| {
             let _ = sender.send(path);
         });
@@ -3134,7 +3496,7 @@ async fn save_destination(app: &tauri::AppHandle, name: &str) -> Result<Option<P
 /// `null` when the user cancels.
 #[tauri::command]
 async fn save_file(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     request: tauri::ipc::Request<'_>,
 ) -> Result<Option<String>, String> {
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
@@ -3146,7 +3508,7 @@ async fn save_file(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| serde_json::from_str::<String>(value).ok())
         .ok_or("File request has no x-file-name header")?;
-    let Some(path) = save_destination(&app, &name).await? else {
+    let Some(path) = save_destination(&window, &name).await? else {
         return Ok(None);
     };
     tokio::fs::write(&path, bytes)
@@ -3159,14 +3521,14 @@ async fn save_file(
 /// checks that `path` is a saved attachment, as for opening it.
 #[tauri::command]
 async fn save_attachment_as(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     hub: tauri::State<'_, Hub>,
     path: String,
     name: String,
 ) -> Result<Option<String>, String> {
     let checked = handle(&hub, Request::OpenAttachment { path }).await?;
     let source = checked["path"].as_str().ok_or("Attachment path missing")?;
-    let Some(destination) = save_destination(&app, &name).await? else {
+    let Some(destination) = save_destination(&window, &name).await? else {
         return Ok(None);
     };
     tokio::fs::copy(source, &destination)
@@ -3218,7 +3580,7 @@ async fn open_media_file(
 /// peer `host`) where the user chooses via `Request::ReadMediaSlice`.
 #[tauri::command]
 async fn save_media_as(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     hub: tauri::State<'_, Hub>,
     path: String,
     cwd: String,
@@ -3237,7 +3599,7 @@ async fn save_media_as(
         },
     )
     .await?;
-    let Some(destination) = save_destination(&app, &name).await? else {
+    let Some(destination) = save_destination(&window, &name).await? else {
         return Ok(None);
     };
     let max_bytes: usize = 20 * 1024 * 1024;
@@ -3279,7 +3641,7 @@ async fn save_media_as(
 /// peer `host`) where the user chooses via `Request::ReadPdfSlice`.
 #[tauri::command]
 async fn save_pdf_as(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     hub: tauri::State<'_, Hub>,
     path: String,
     cwd: String,
@@ -3297,7 +3659,7 @@ async fn save_pdf_as(
         },
     )
     .await?;
-    let Some(destination) = save_destination(&app, &name).await? else {
+    let Some(destination) = save_destination(&window, &name).await? else {
         return Ok(None);
     };
     let assembled = crate::page_preview::read_full_pdf(&hub.0, &path, &cwd, host).await?;
@@ -3367,6 +3729,8 @@ pub(crate) async fn exit_cleanly(app: &tauri::AppHandle, code: i32) {
         return;
     }
     crate::tray::remove(app).await;
+    let saving = app.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::windows::save_now(&saving)).await;
     #[cfg(target_os = "linux")]
     teardown_linux_webviews(app).await;
     if let Some(previews) = app.try_state::<crate::page_preview::PagePreviews>() {
@@ -3384,29 +3748,39 @@ pub(crate) async fn exit_cleanly(app: &tauri::AppHandle, code: i32) {
 pub(crate) fn request_quit(app: &tauri::AppHandle) {
     let has_hub = app.try_state::<Hub>().is_some();
     let loaded = app
-        .try_state::<StartupWindow>()
-        .is_some_and(|startup| *startup.loaded.lock());
+        .try_state::<Windows>()
+        .is_some_and(|windows| windows.any_loaded());
     match exit_decision(is_quitting(app), has_hub, loaded, None) {
         ExitDecision::HoldForTeardown => {}
         ExitDecision::PromptWindow => {
             focus(app);
-            let _ = app.emit("river-pilot-quit", ());
+            crate::windows::tell_active(app, "river-pilot-quit", ());
         }
         ExitDecision::Allow => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                quit(app).await;
+                quit_app(&app).await;
             });
         }
     }
 }
 
+/// Quits, once the other windows have saved what was typed in them; the one
+/// that asks has saved its own.
 #[tauri::command]
-async fn quit(app: tauri::AppHandle) {
-    // What this window's Simulator pane alone booted is shut down as the user quits.
-    crate::simulator::quitting(&app).await;
-    shutdown_isolated_daemon(&app).await;
-    exit_cleanly(&app, 0).await;
+async fn quit(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    crate::windows::save_others(&app, window.label())
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    quit_app(&app).await;
+    Ok(())
+}
+
+async fn quit_app(app: &tauri::AppHandle) {
+    // What a window's Simulator pane alone booted is shut down as the user quits.
+    crate::simulator::quitting(app).await;
+    shutdown_isolated_daemon(app).await;
+    exit_cleanly(app, 0).await;
 }
 
 /// How long River Pilot > Reload Window waits for the window to say it heard,
@@ -3438,8 +3812,8 @@ impl ReloadAsks {
 /// Asks the window to save its drafts and reload, as the native Reload Window
 /// menu item does.
 #[tauri::command]
-fn reload_window(app: tauri::AppHandle) {
-    ask_window_to_reload(&app);
+fn reload_window(app: tauri::AppHandle, window: tauri::WebviewWindow) {
+    ask_window_to_reload(&app, window.label());
 }
 
 /// The window heard River Pilot > Reload Window and is saving its drafts before
@@ -3455,9 +3829,10 @@ fn reload_heard(app: tauri::AppHandle) {
 /// so it stayed. The host asks whether to reload anyway, since after a
 /// render failure the window may have nowhere left to say so itself.
 #[tauri::command]
-fn reload_save_failed(app: tauri::AppHandle) {
+fn reload_save_failed(app: tauri::AppHandle, window: tauri::WebviewWindow) {
     offer_reload_discarding_drafts(
         &app,
+        window.label(),
         "River Pilot could not save your drafts, so it did not reload the window.",
     );
 }
@@ -3465,20 +3840,20 @@ fn reload_save_failed(app: tauri::AppHandle) {
 /// Asks the window to save its drafts and reload, as quitting does. A
 /// window that does not answer has stopped running its code, so the host
 /// offers to reload it anyway, losing what was not yet saved.
-fn ask_window_to_reload(app: &tauri::AppHandle) {
+fn ask_window_to_reload(app: &tauri::AppHandle, window: &str) {
     let Some(asks) = app.try_state::<ReloadAsks>() else {
         return;
     };
     let ask = asks.ask();
-    if let Err(error) = app.emit("river-pilot-reload", ()) {
-        error!(%error, "asking the window to reload");
-    }
+    crate::windows::tell(app, window, "river-pilot-reload", ());
     let app = app.clone();
+    let window = window.to_owned();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(RELOAD_ANSWER).await;
         if !app.state::<ReloadAsks>().answered(ask) {
             offer_reload_discarding_drafts(
                 &app,
+                &window,
                 "The window did not answer, so River Pilot could not save your drafts before reloading it.",
             );
         }
@@ -3487,8 +3862,9 @@ fn ask_window_to_reload(app: &tauri::AppHandle) {
 
 /// Asks, after `why`, whether to reload the window without saving drafts,
 /// and reloads it only if the user says so.
-fn offer_reload_discarding_drafts(app: &tauri::AppHandle, why: &str) {
+fn offer_reload_discarding_drafts(app: &tauri::AppHandle, window: &str, why: &str) {
     let reload = app.clone();
+    let window = window.to_owned();
     app.dialog()
         .message(format!(
             "{why}\n\nReload anyway? Text typed since a draft was last saved will be lost."
@@ -3501,7 +3877,7 @@ fn offer_reload_discarding_drafts(app: &tauri::AppHandle, why: &str) {
         ))
         .show(move |confirmed| {
             if confirmed
-                && let Some(window) = reload.get_webview_window("main")
+                && let Some(window) = reload.get_webview_window(&window)
                 && let Err(error) = window.reload()
             {
                 error!(%error, "reloading the window");
@@ -3569,6 +3945,29 @@ mod tests {
             serde_json::json!({ "type": "rawKeyDown", "commands": ["Paste"] })
         );
         assert!(windows_edit_command_payload("delete").is_none());
+    }
+
+    /// Only a Linux machine has the starter, so its paths are Unix ones.
+    #[cfg(unix)]
+    #[test]
+    fn a_window_the_installed_starter_opened_hands_over_like_any_other() {
+        use std::path::Path;
+
+        let home = Path::new("/home/ada");
+        let starter =
+            r#"["/home/ada/.local/share/river-pilot/daemon/current/river-pilot-daemon","link"]"#;
+        assert!(super::starter_command(starter, Some(home)));
+        assert!(!super::starter_command(
+            starter,
+            Some(Path::new("/home/bob"))
+        ));
+        assert!(!super::starter_command(starter, None));
+        for chosen in [
+            r#"["ssh","vm-ada","river-pilot-daemon","link"]"#,
+            "river-pilot",
+        ] {
+            assert!(!super::starter_command(chosen, Some(home)), "{chosen}");
+        }
     }
 
     #[test]

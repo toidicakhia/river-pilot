@@ -557,7 +557,7 @@ describe('images in the Share box', () => {
     const paths = ['/Users/someone/work', '~/notes.md'];
     previews.gist = async () => ({ leftOut: [], paths });
     const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
-    expect(box.textContent).toContain('This document names 2 places on your computers.');
+    expect(box.textContent).toContain('This document includes 2 personal file paths.');
     const listed = [...box.querySelectorAll('.share-paths code')].map((path) => path.textContent);
     expect(listed).toEqual(paths);
     expect(primary(box).textContent).toBe('Create link anyway');

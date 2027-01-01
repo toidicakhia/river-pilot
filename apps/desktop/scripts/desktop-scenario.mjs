@@ -125,6 +125,8 @@ const PROXIED_SPECS = [
   'sidebar-intents.e2e.mjs',
   'turns-first.e2e.mjs',
 ];
+// Specs run again, in a second launch of the app on what the first left.
+const RELAUNCHED_SPECS = ['multi-window.e2e.mjs'];
 // Specs whose hub links a second daemon, which stands in for another machine.
 const PEER_SPECS = [
   'bad-wifi.e2e.mjs',
@@ -151,6 +153,7 @@ const PEER_SPECS = [
   'linked-sign-in.e2e.mjs',
   'linked-host-models.e2e.mjs',
   'shared-host.e2e.mjs',
+  'multi-window.e2e.mjs',
 ];
 if (process.env.RIVER_PILOT_STARTUP_FAILURE !== 'config-watcher') {
   const config = join(root, 'data', 'config');
@@ -281,7 +284,9 @@ if (process.env.RIVER_PILOT_STARTUP_FAILURE) {
       );
       break;
     default:
-      throw new Error(`Unknown RIVER_PILOT_STARTUP_FAILURE: ${process.env.RIVER_PILOT_STARTUP_FAILURE}`);
+      throw new Error(
+        `Unknown RIVER_PILOT_STARTUP_FAILURE: ${process.env.RIVER_PILOT_STARTUP_FAILURE}`,
+      );
   }
 }
 // The daemon finds the old Mac store only with no RIVER_PILOT_DATA_DIR, and the app starts that daemon.
@@ -310,7 +315,11 @@ const daemonCommand = (variable) =>
   process.env[variable] ? [process.env[variable]] : [binary, 'daemon'];
 
 /** Starts a daemon logging to `log`, a file descriptor, or to this process's output. */
-function startLocalDaemon(env, log = 'inherit', command = daemonCommand('RIVER_PILOT_TEST_HUB_DAEMON')) {
+function startLocalDaemon(
+  env,
+  log = 'inherit',
+  command = daemonCommand('RIVER_PILOT_TEST_HUB_DAEMON'),
+) {
   const [program, ...args] = command;
   const child = spawn(program, [...args, 'run'], { env, stdio: ['ignore', log, log] });
   child.on('exit', (code, signal) => {
@@ -476,7 +485,10 @@ try {
     );
     // The peer is a team's shared daemon, which the hub links to one way.
     if (process.env.RIVER_PILOT_TEST_SPEC.endsWith('/shared-host.e2e.mjs'))
-      await writeFile(join(peerRoot, 'config', 'river-pilot', 'shared-daemon.toml'), 'enabled = true\n');
+      await writeFile(
+        join(peerRoot, 'config', 'river-pilot', 'shared-daemon.toml'),
+        'enabled = true\n',
+      );
     env.RIVER_PILOT_TEST_PEER_WORKSPACE = join(peerRoot, 'workspace');
     const peerCommand = [
       process.execPath,
@@ -534,14 +546,20 @@ try {
     await runReleasedDaemons(env, peerEnv);
   }
   if (peerEnv) {
-    const peerLog = openSync(join(process.env.RIVER_PILOT_TEST_RESULTS ?? root, 'peer-daemon.log'), 'w');
+    const peerLog = openSync(
+      join(process.env.RIVER_PILOT_TEST_RESULTS ?? root, 'peer-daemon.log'),
+      'w',
+    );
     peer = startLocalDaemon(peerEnv, peerLog, daemonCommand('RIVER_PILOT_TEST_PEER_DAEMON'));
     closeSync(peerLog);
     env.RIVER_PILOT_TEST_PEER_PID = String(peer.pid);
   }
   if (process.env.RIVER_PILOT_TEST_HUB_DAEMON) {
     // The app attaches to the published hub as it is, instead of replacing it with its own build.
-    env.RIVER_PILOT_HUB_COMMAND ??= JSON.stringify([...daemonCommand('RIVER_PILOT_TEST_HUB_DAEMON'), 'link']);
+    env.RIVER_PILOT_HUB_COMMAND ??= JSON.stringify([
+      ...daemonCommand('RIVER_PILOT_TEST_HUB_DAEMON'),
+      'link',
+    ]);
   }
   const legacy = legacyMove && (await import(resolve('tests/legacy-store.mjs')));
   if (legacy) await legacy.seedLegacyStore(binary, env);
@@ -549,7 +567,7 @@ try {
   daemon = startLocalDaemon(env);
   env.RIVER_PILOT_TEST_DAEMON_PID = String(daemon.pid);
   if (legacy) await legacy.copyStarted(env);
-  status =
+  const launch = async () =>
     process.platform === 'darwin'
       ? await runGuarded('pnpm', args, {
           env,
@@ -559,6 +577,14 @@ try {
           },
         })
       : (spawnSync('pnpm', args, { env, stdio: 'inherit' }).status ?? 1);
+  status = await launch();
+  if (
+    status === 0 &&
+    RELAUNCHED_SPECS.some((spec) => process.env.RIVER_PILOT_TEST_SPEC.endsWith(`/${spec}`))
+  ) {
+    env.RIVER_PILOT_TEST_RELAUNCH = '1';
+    status = await launch();
+  }
 } finally {
   if (legacyMove) (await import(resolve('tests/legacy-store.mjs'))).removeAgent(env);
   // The daemons the scenario's installs started on its throwaway hosts.

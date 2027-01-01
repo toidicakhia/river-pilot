@@ -546,6 +546,115 @@ fn push_test_hook(point: &'static str, key: String, f: impl FnOnce() + Send + 's
     rpcs::TEST_HOOKS.lock().push((point, key, Box::new(f)));
 }
 
+/// Admits a hosted external turn via `enqueue_hosted_external_turn` and
+/// synthesizes terminal settlement in SQLite without running an agent loop.
+/// Holds `lock_delivery` across enqueue, `queued_messages` deletion (mirroring
+/// `Store::write_event` when the session consumes a user item), and settlement,
+/// then drains the detached `queue::deliver` task past `lock_delivery` under a
+/// `"send"` gate guard so a settled request can never be claimed later (e.g.
+/// racing with `end_via_signout`).
+async fn admit_and_settle_hosted_turn(
+    core: &Core,
+    session: &Arc<HostedSession>,
+    input: ExternalTurnInput<'_>,
+    status: &str,
+) -> Result<String> {
+    struct GateHookGuard {
+        tid: String,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        delivery_consumed: Arc<std::sync::atomic::AtomicBool>,
+        send_consumed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for GateHookGuard {
+        fn drop(&mut self) {
+            self.armed.store(false, Ordering::SeqCst);
+            if !self.delivery_consumed.load(Ordering::SeqCst) {
+                crate::agent::gate_hook::run(&self.tid, "delivery");
+            }
+            if !self.send_consumed.load(Ordering::SeqCst) {
+                crate::agent::gate_hook::run(&self.tid, "send");
+            }
+        }
+    }
+
+    let tid = input.thread_id;
+    let delivery = core.state.agent.lock_delivery(tid).await?;
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let delivery_consumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let send_consumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let send_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Declared after `delivery` so early exit/unwind disarms & cleans hooks before releasing it.
+    let hook_guard = GateHookGuard {
+        tid: tid.to_owned(),
+        armed: armed.clone(),
+        delivery_consumed: delivery_consumed.clone(),
+        send_consumed: send_consumed.clone(),
+    };
+    let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel::<()>();
+    crate::agent::gate_hook::install(
+        tid,
+        "delivery",
+        Box::new(move || {
+            delivery_consumed.store(true, Ordering::SeqCst);
+            let _ = delivered_tx.send(());
+        }),
+    );
+    let send_reached_cl = send_reached.clone();
+    crate::agent::gate_hook::install(
+        tid,
+        "send",
+        Box::new(move || {
+            send_consumed.store(true, Ordering::SeqCst);
+            if armed.load(Ordering::SeqCst) {
+                send_reached_cl.store(true, Ordering::SeqCst);
+                panic!("settled hosted request must never be claimed for delivery");
+            }
+        }),
+    );
+    let rid =
+        super::enqueue_hosted_external_turn(core, session, input)?.expect("admitted hosted turn");
+    {
+        let mut st = core.state.store.lock();
+        let deleted = st.conn.execute(
+            "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+            rusqlite::params![tid, &rid],
+        )?;
+        assert_eq!(
+            deleted, 1,
+            "admitted hosted turn must have a queued_messages row to consume"
+        );
+        st.conn.execute(
+            "UPDATE requests SET body=json_set(body,'$.state','active') WHERE thread_id=?1 AND id=?2",
+            rusqlite::params![tid, &rid],
+        )?;
+        let mut th = st.thread(tid)?;
+        th.status = Status::Running;
+        th.request_id = Some(rid.clone());
+        st.save_thread(&th)?;
+        st.event(&json!({
+            "kind": "status",
+            "threadId": tid,
+            "status": status,
+            "turn": false
+        }))?;
+    }
+    drop(delivery);
+    timeout(WAIT, delivered_rx)
+        .await
+        .context("spawned queue::deliver task did not enter lock_delivery")??;
+    drop(
+        timeout(WAIT, core.state.agent.lock_delivery(tid))
+            .await
+            .context("spawned queue::deliver task did not release lock_delivery")??,
+    );
+    drop(hook_guard);
+    assert!(
+        !send_reached.load(Ordering::SeqCst),
+        "settled hosted request must never be claimed for delivery"
+    );
+    Ok(rid)
+}
+
 async fn run_inbound_read_rpcs(dir: &Arc<MockHostedDir>, phase: EndPhase) -> Result<()> {
     let (_tmp, core, tid, brief_id, share_id, session) =
         setup_hosted_core(dir, "sub-alice").await?;
@@ -2920,40 +3029,21 @@ async fn canceled_failed_hosted_reply_never_delivers_under_replacement_session()
 
     // 1. Admit hosted turns via real `enqueue_hosted_external_turn` (stamps `$.hostedOwner="sub-alice"`
     //    atomically on `requests.body`), then settle `r_fail` (`Status::Failed`) & `r_replied` (`Status::Idle`).
-    let admit_and_settle = |ext_id: &str, status: &str, s: &Arc<HostedSession>| -> Result<String> {
-        let rid = super::enqueue_hosted_external_turn(
-            &core,
-            s,
-            ExternalTurnInput {
-                caller: &caller,
-                share_id: &share_id,
-                thread_id: &tid,
-                external_request_id: ext_id,
-                kind: ExternalContextKind::Request,
-                text: ext_id,
-                min_share_set_version: None,
-            },
-        )?
-        .expect("admitted hosted turn");
-        let mut st = core.state.store.lock();
-        st.conn.execute(
-            "UPDATE requests SET body=json_set(body,'$.state','active') WHERE thread_id=?1 AND id=?2",
-            rusqlite::params![&tid, &rid],
-        )?;
-        let mut th = st.thread(&tid)?;
-        th.status = Status::Running;
-        th.request_id = Some(rid.clone());
-        st.save_thread(&th)?;
-        st.event(&json!({
-            "kind": "status",
-            "threadId": tid,
-            "status": status,
-            "turn": false
-        }))?;
-        Ok(rid)
+    let turn = |ext_id: &'static str| ExternalTurnInput {
+        caller: &caller,
+        share_id: &share_id,
+        thread_id: &tid,
+        external_request_id: ext_id,
+        kind: ExternalContextKind::Request,
+        text: ext_id,
+        min_share_set_version: None,
     };
-    let r_fail = admit_and_settle("ext-fail-before-cancel", "failed", &s_alice)?;
-    let r_replied = admit_and_settle("ext-replied-before-switch", "idle", &s_alice)?;
+    let r_fail =
+        admit_and_settle_hosted_turn(&core, &s_alice, turn("ext-fail-before-cancel"), "failed")
+            .await?;
+    let r_replied =
+        admit_and_settle_hosted_turn(&core, &s_alice, turn("ext-replied-before-switch"), "idle")
+            .await?;
     let due_init =
         TeamSharingDb::open(&core.state.root, &core.state.host)?.due_replies(i64::MAX)?;
     assert_eq!(
@@ -3105,7 +3195,8 @@ async fn canceled_failed_hosted_reply_never_delivers_under_replacement_session()
     // (1) Swap test: `s_alice_2` settles a brand-new reply `r_s2_new` right after `s_alice` ended ->
     //     `r_s2_new` stays deliverable & in `team_reply_outbox` (while `s_alice`'s `r_replied` &
     //     `r_fail` are purged and never delivered!).
-    let r_s2_new = admit_and_settle("ext-s2-fresh-reply", "idle", &s_alice_2)?;
+    let r_s2_new =
+        admit_and_settle_hosted_turn(&core, &s_alice_2, turn("ext-s2-fresh-reply"), "idle").await?;
     let dl = tokio::time::Instant::now() + WAIT;
     loop {
         let due_now =
@@ -3282,7 +3373,7 @@ async fn canceled_failed_hosted_reply_never_delivers_under_replacement_session()
         })?
         .id;
     let s_rec_alice = sync_hosted_session(&core_rec).context("s_rec_alice")?;
-    let r_rec = super::enqueue_hosted_external_turn(
+    let r_rec = admit_and_settle_hosted_turn(
         &core_rec,
         &s_rec_alice,
         ExternalTurnInput {
@@ -3294,25 +3385,9 @@ async fn canceled_failed_hosted_reply_never_delivers_under_replacement_session()
             text: "crash recovery",
             min_share_set_version: None,
         },
-    )?
-    .expect("admitted r_rec");
-    {
-        let mut st = core_rec.state.store.lock();
-        st.conn.execute(
-            "UPDATE requests SET body=json_set(body,'$.state','active') WHERE thread_id=?1 AND id=?2",
-            rusqlite::params![&tid_rec, &r_rec],
-        )?;
-        let mut th = st.thread(&tid_rec)?;
-        th.status = Status::Running;
-        th.request_id = Some(r_rec.clone());
-        st.save_thread(&th)?;
-        st.event(&json!({
-            "kind": "status",
-            "threadId": tid_rec,
-            "status": "idle",
-            "turn": false
-        }))?;
-    }
+        "idle",
+    )
+    .await?;
     // Simulate crash losing `team_reply_outbox` row + daemon restart where Bob signs in next!
     TeamSharingDb::open(&core_rec.state.root, &core_rec.state.host)?.ack_reply(&r_rec)?;
     super::simulate_restart_clear_hosted_root(&core_rec.state.root);
@@ -3611,7 +3686,7 @@ async fn dead_session_settle_restart_inherit_and_bounded_requests_regressions() 
         let caller = hosted_caller(peer);
         // Seed a `replied` request settled right BEFORE `s_alice` ended (commit-to-enqueue race:
         // simulate `externalReplyDelivered = 0` still sitting in `threads.sqlite` when `s_alice` ends).
-        let r_live_race = super::enqueue_hosted_external_turn(
+        admit_and_settle_hosted_turn(
             &core,
             &s_alice,
             ExternalTurnInput {
@@ -3623,25 +3698,9 @@ async fn dead_session_settle_restart_inherit_and_bounded_requests_regressions() 
                 text: "race replied",
                 min_share_set_version: None,
             },
-        )?
-        .expect("admitted");
-        {
-            let mut st = core.state.store.lock();
-            st.conn.execute(
-                "UPDATE requests SET body=json_set(body,'$.state','active') WHERE thread_id=?1 AND id=?2",
-                rusqlite::params![&tid, &r_live_race],
-            )?;
-            let mut th = st.thread(&tid)?;
-            th.status = Status::Running;
-            th.request_id = Some(r_live_race.clone());
-            st.save_thread(&th)?;
-            st.event(&json!({
-                "kind": "status",
-                "threadId": tid,
-                "status": "idle",
-                "turn": false
-            }))?;
-        }
+            "idle",
+        )
+        .await?;
         // Also seed a queued request retired AFTER `s_alice` ended (before bg cancel runs).
         let r_dead_retire = {
             let mut st = core.state.store.lock();

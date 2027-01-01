@@ -67,16 +67,17 @@ struct PlacementUndoTests {
         defer { store.stop() }
         let oldHost = try #require(store.hosts.first(where: { $0.id != a.host }))
         let edits = store.placementEdits
-        let reversible = try #require(edits[a])
-        #expect(reversible.map(\.to) == [.backlog, .retired])
-        #expect(reversible.allSatisfy { $0.confirmation == nil })
+        let currentEdits = try #require(edits[a])
+        #expect(currentEdits.map(\.to) == [.backlog, .retired])
+        #expect(currentEdits.map(\.reversible) == [true, false])
+        #expect(currentEdits.allSatisfy { $0.confirmation == nil })
         #expect(edits[ThreadKey(host: oldHost.id, thread: a.thread)]?.allSatisfy { $0.confirmation != nil } == true)
         #expect(edits[ThreadKey(host: a.host, thread: "question")]?.last?.to == .retired)
         for id in ["approval", "busy"] {
             #expect(edits[ThreadKey(host: a.host, thread: id)]?.map(\.to) == [.backlog])
         }
         store.resync(host: a.host)
-        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(reversible[0]) }
+        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(currentEdits[0]) }
         #expect(store.placementUndo.moves.isEmpty)
         #expect(socket.sentFrames.allSatisfy { $0["call"] != "act" && $0["call"] != "command" })
     }
@@ -92,7 +93,7 @@ struct PlacementUndoTests {
         #expect(history.nextDeadline == start + 300)
         history.pause(false, at: start + 17)
         #expect(history.nextDeadline == start + 23)
-        let second = history.begin(try #require(store.placementEdits[b]?.last), at: start + 21)
+        let second = history.begin(try #require(store.placementEdits[b]?.first), at: start + 21)
         #expect(history.nextDeadline == start + 29)
         history.expire(at: start + 29)
         #expect(history.visible.isEmpty)
@@ -112,7 +113,7 @@ struct PlacementUndoTests {
         defer { store.stop() }
         let history = store.placementUndo
         let editA = try #require(store.placementEdits[a]?.first)
-        let editB = try #require(store.placementEdits[b]?.last)
+        let editB = try #require(store.placementEdits[b]?.first)
         let first = Task { try await store.applyPlacement(editA) }
         let moveA = try await call(0)
         let second = Task { try await store.applyPlacement(editB) }
@@ -122,13 +123,13 @@ struct PlacementUndoTests {
         #expect(moves.allSatisfy { $0.state == .moving && UUID(uuidString: $0.id) != nil })
         #expect(moveA["args"]?["action"] == ["action": "place_with_undo", "id": "a", "from": "active",
                                           "placement": "backlog", "token": .string(moves[1].id)])
-        #expect(moveB["args"]?["action"]?["placement"] == "retired")
+        #expect(moveB["args"]?["action"]?["placement"] == "backlog")
         history.dismiss()
         store.undoLatestPlacement()
         store.undoLatestPlacement()
         store.undoLatestPlacement()
         #expect(history.latest == nil && commands.count == 2)
-        try confirm(moveB, on: store, thread: b, placement: .retired)
+        try confirm(moveB, on: store, thread: b, placement: .backlog)
         try await second.value
         let undoB = try await call(2)
         #expect(undoB["args"]?["action"] == ["action": "undo_placement", "id": "b", "token": .string(moves[0].id)])
@@ -148,12 +149,17 @@ struct PlacementUndoTests {
         let store = try await connected()
         defer { store.stop() }
         let history = store.placementUndo
-        for (index, destination) in [Placement.backlog, .retired].enumerated() {
-            let edit = try #require(store.placementEdits[a]?.first(where: { $0.to == destination }))
+        for index in 0..<2 {
+            if index == 1 {
+                let reopened = RiverPilotThread(id: a.thread, title: a.thread, placement: .active)
+                let event = RuntimeEvent(kind: "thread", threadId: reopened.id, thread: reopened)
+                store.apply(.event(host: a.host, event: "river-pilot-event", payload: try JSONValue(encoding: event)))
+            }
+            let edit = try #require(store.placementEdits[a]?.first(where: { $0.to == .backlog }))
             let attempt = Task { try await store.applyPlacement(edit) }
             let request = try await call(index)
             #expect(request["args"]?["action"]?["from"]?.stringValue == edit.from.rawValue)
-            try confirm(request, on: store, thread: a, placement: destination)
+            try confirm(request, on: store, thread: a, placement: .backlog)
             try await attempt.value
         }
         let moves = history.moves
@@ -206,8 +212,8 @@ struct PlacementUndoTests {
     func undoWaitsForTheOriginalReceiptEvenIfASnapshotPrecedesTheCommit(hostError: Bool) async throws {
         let store = try await connected()
         defer { store.stop() }
-        let retire = try #require(store.placementEdits[a]?.last)
-        let attempt = Task { try await store.applyPlacement(retire) }
+        let move = try #require(store.placementEdits[a]?.first)
+        let attempt = Task { try await store.applyPlacement(move) }
         let request = try await call(0)
         if hostError {
             try fail(request, "Reply lost")
@@ -228,7 +234,7 @@ struct PlacementUndoTests {
         let repeatCall = try await call(2)
         try #require(repeatCall["args"] == request["args"])
         #expect(commands.count == 3)
-        try confirm(request, on: store, thread: a, placement: .retired)
+        try confirm(request, on: store, thread: a, placement: .backlog)
         try reply(repeatCall, ["repeated": true, "id": "a", "rev": 9])
         let undo = try await call(3)
         #expect(undo["args"]?["action"]?["action"] == "undo_placement")
@@ -248,8 +254,11 @@ struct PlacementUndoTests {
         try confirm(await call(0), on: store, thread: a, placement: .backlog)
         try await first.value
         let earlier = try #require(history.latest)
-        let retire = try #require(store.placementEdits[a]?.last)
-        let second = Task { try await store.applyPlacement(retire) }
+        let reopened = RiverPilotThread(id: a.thread, title: a.thread, placement: .active)
+        let event = RuntimeEvent(kind: "thread", threadId: reopened.id, thread: reopened)
+        store.apply(.event(host: a.host, event: "river-pilot-event", payload: try JSONValue(encoding: event)))
+        let again = try #require(store.placementEdits[a]?.first(where: { $0.to == .backlog }))
+        let second = Task { try await store.applyPlacement(again) }
         let forward = try await call(1)
         store.undoPlacements(history.moves)
         if replay {
@@ -311,8 +320,8 @@ struct PlacementUndoTests {
         let first = Task { try await store.applyPlacement(backlog) }
         try confirm(await call(0), on: store, thread: b, placement: .backlog)
         try await first.value
-        let retire = try #require(store.placementEdits[a]?.last)
-        let attempt = Task { try await store.applyPlacement(retire) }
+        let move = try #require(store.placementEdits[a]?.first)
+        let attempt = Task { try await store.applyPlacement(move) }
         let original = try await call(1)
         try fail(original, "Reply lost")
         await #expect(throws: RelayError.self) { try await attempt.value }
@@ -331,7 +340,7 @@ struct PlacementUndoTests {
         store.undoPlacements(stale)
         try #require(history.moves.map(\.key) == [a] && history.queuedKeys == [a])
         #expect(history.nextDeadline == nil && history.latest == nil)
-        try confirm(replay, on: store, thread: a, placement: .retired)
+        try confirm(replay, on: store, thread: a, placement: .backlog)
         let undo = try await call(3)
         #expect(undo["args"]?["action"]?["action"] == "undo_placement")
         #expect(undo["args"]?["action"]?["token"] == original["args"]?["action"]?["token"])
@@ -370,8 +379,8 @@ struct PlacementUndoTests {
     @Test func unconfirmedRetryMustStillReconcileRatherThanSubmitUndoForAMissingToken() async throws {
         let store = try await connected()
         defer { store.stop() }
-        let retire = try #require(store.placementEdits[a]?.last)
-        let attempt = Task { try await store.applyPlacement(retire) }
+        let move = try #require(store.placementEdits[a]?.first)
+        let attempt = Task { try await store.applyPlacement(move) }
         let request = try await call(0)
         try fail(request, "Busy")
         await #expect(throws: RelayError.self) { try await attempt.value }
@@ -394,7 +403,7 @@ struct PlacementUndoTests {
         let store = try await connected(now: { clock.date })
         defer { store.stop() }
         let moveA = try #require(store.placementEdits[a]?.first)
-        let moveB = try #require(store.placementEdits[b]?.last)
+        let moveB = try #require(store.placementEdits[b]?.first)
         let first = Task { try await store.applyPlacement(moveA) }
         try confirm(await call(0), on: store, thread: a, placement: .backlog)
         try await first.value
@@ -409,7 +418,7 @@ struct PlacementUndoTests {
         #expect(undoA["args"]?["action"]?["id"] == .string(a.thread))
         try confirm(undoA, on: store, thread: a, placement: .active)
         try #require(await eventually { store.placementUndo.moves.map(\.key) == [b] })
-        try confirm(pending, on: store, thread: b, placement: .retired)
+        try confirm(pending, on: store, thread: b, placement: .backlog)
         try await second.value
         let undoB = try await call(3)
         #expect(undoB["args"]?["action"]?["id"] == .string(b.thread))
@@ -474,10 +483,10 @@ struct PlacementUndoTests {
     @Test func lostReplyDoesNotClaimSuccessOrFallBackToADestructiveAction() async throws {
         let store = try await connected()
         defer { store.stop() }
-        let retire = try #require(store.placementEdits[a]?.last)
-        let attempt = Task { try await store.applyPlacement(retire) }
+        let move = try #require(store.placementEdits[a]?.first)
+        let attempt = Task { try await store.applyPlacement(move) }
         let request = try await call(0)
-        let row = RiverPilotThread(id: a.thread, title: "Retired", placement: .retired)
+        let row = RiverPilotThread(id: a.thread, title: "Backlog", placement: .backlog)
         let event = RuntimeEvent(kind: "thread", threadId: row.id, thread: row)
         store.apply(.event(host: a.host, event: "river-pilot-event", payload: try JSONValue(encoding: event)))
         socket.deliver(["type": "error", "host": .string(a.host), "id": try #require(request["id"]), "error": "Reply lost"])
@@ -489,5 +498,102 @@ struct PlacementUndoTests {
         #expect(socket.sentFrames.allSatisfy { $0["call"] != "act" } && commands.count == 1)
         store.forgetHosts([a.host])
         #expect(store.placementUndo.moves.isEmpty)
+    }
+
+    @Test func retiringUsesSetPlacementWithoutUndoToastAndClearsSupersededBacklogUndo() async throws {
+        let store = try await connected()
+        defer { store.stop() }
+        // Move B to Backlog (keeps its undo toast), then retire A from Active: A gets no toast and B's stays.
+        let backlogB = try #require(store.placementEdits[b]?.first { $0.to == .backlog })
+        let moveB = Task { try await store.applyPlacement(backlogB) }
+        try confirm(await call(0), on: store, thread: b, placement: .backlog)
+        try await moveB.value
+        #expect(store.placementUndo.visible.map(\.key) == [b])
+
+        let retireA = try #require(store.placementEdits[a]?.first { $0.to == .retired })
+        #expect(retireA.confirmation == nil)
+        let retireATask = Task { try await store.applyPlacement(retireA) }
+        try #require(await eventually { socket.sentFrames.contains { $0["call"] == "act" } })
+        let actA = try #require(socket.sentFrames.first { $0["call"] == "act" })
+        #expect(actA["args"]?["action"] == ["action": "set_placement", "id": "a", "placement": "retired"])
+        try confirm(actA, on: store, thread: a, placement: .retired)
+        try await retireATask.value
+        #expect(commands.count == 1)
+        #expect(store.placementUndo.moves.map(\.key) == [b])
+        #expect(store.placementUndo.visible.map(\.key) == [b])
+
+        // Retiring B from Backlog clears B's superseded Backlog undo entry and adds no new toast.
+        let retireB = try #require(store.placementEdits[b]?.first { $0.to == .retired })
+        #expect(retireB.confirmation == nil)
+        let retireBTask = Task { try await store.applyPlacement(retireB) }
+        try #require(await eventually { socket.sentFrames.filter { $0["call"] == "act" }.count == 2 })
+        let actB = try #require(socket.sentFrames.last { $0["call"] == "act" })
+        #expect(actB["args"]?["action"] == ["action": "set_placement", "id": "b", "placement": "retired"])
+        try confirm(actB, on: store, thread: b, placement: .retired)
+        try await retireBTask.value
+        #expect(commands.count == 1)
+        #expect(store.placementUndo.moves.isEmpty && store.placementUndo.visible.isEmpty)
+    }
+
+    @Test func retiringFailurePropagatesErrorWithoutEnteringUndoHistory() async throws {
+        let store = try await connected()
+        defer { store.stop() }
+        let retire = try #require(store.placementEdits[a]?.first { $0.to == .retired })
+        let attempt = Task { try await store.applyPlacement(retire) }
+        try #require(await eventually { socket.sentFrames.contains { $0["call"] == "act" } })
+        let act = try #require(socket.sentFrames.first { $0["call"] == "act" })
+        try fail(act, "Stop the active turn before retiring this thread")
+        await #expect(throws: RelayError.self) { try await attempt.value }
+        #expect(store.placementUndo.moves.isEmpty && store.placementUndo.visible.isEmpty)
+        #expect(commands.isEmpty)
+    }
+
+    @Test func retiringRequiresPlacementEditsCapabilityEvenWhenPlacementUndoIsAdvertised() async throws {
+        var snapshot = Snapshot(threads: [RiverPilotThread(id: a.thread, title: "First")])
+        snapshot.capabilities = Capabilities(commands: true, placementUndo: true)
+        let encoded = try JSONValue(encoding: snapshot)
+        socket.responder = { frame in
+            guard frame["call"] == "snapshot", let id = frame["id"], let host = frame["host"] else { return nil }
+            return ["type": "result", "host": host, "id": id, "result": encoded]
+        }
+        let opener = ScriptedOpener()
+        opener.enqueue(socket)
+        let store = ThreadStore(relay: RelayClient(connector: opener, timing: storeTiming), commandRetry: .milliseconds(5))
+        store.start()
+        defer { store.stop() }
+        try #require(await eventually { store.connection == .open })
+        socket.deliver(FakeHost.hostsFrame)
+        try #require(await eventually { store.hasCurrentSnapshot(a.host) })
+        #expect(store.placementEdits[a]?.map(\.to) == [.backlog])
+    }
+
+    @Test func retirementAndNonTombstoneDeletionEventsPruneSupersededBacklogUndoEvenIfActReplyIsLost() async throws {
+        let store = try await connected()
+        defer { store.stop() }
+        for (index, key) in [a, b].enumerated() {
+            let backlog = try #require(store.placementEdits[key]?.first { $0.to == .backlog })
+            let move = Task { try await store.applyPlacement(backlog) }
+            try confirm(await call(index), on: store, thread: key, placement: .backlog)
+            try await move.value
+        }
+        #expect(store.placementUndo.visible.map(\.key) == [b, a])
+
+        // Host commits Backlog -> Retired for `a` and emits the retired row, then the `act` reply is lost.
+        let retireA = try #require(store.placementEdits[a]?.first { $0.to == .retired })
+        let attemptA = Task { try await store.applyPlacement(retireA) }
+        try #require(await eventually { socket.sentFrames.contains { $0["call"] == "act" } })
+        let actA = try #require(socket.sentFrames.first { $0["call"] == "act" })
+        let retiredRow = RiverPilotThread(id: a.thread, title: "First", placement: .retired)
+        let retiredEvent = RuntimeEvent(kind: "thread", threadId: retiredRow.id, thread: retiredRow)
+        store.apply(.event(host: a.host, event: "river-pilot-event", payload: try JSONValue(encoding: retiredEvent)))
+        try fail(actA, "Reply lost")
+        await #expect(throws: RelayError.self) { try await attemptA.value }
+        #expect(store.placementUndo.moves.map(\.key) == [b])
+        #expect(store.placementUndo.visible.map(\.key) == [b])
+
+        // Empty-thread retirement emits a non-tombstone `threadDeleted` event (`deleted: nil`); prune `b` too.
+        let deletedEvent = RuntimeEvent(kind: "threadDeleted", threadId: b.thread)
+        store.apply(.event(host: b.host, event: "river-pilot-event", payload: try JSONValue(encoding: deletedEvent)))
+        #expect(store.placementUndo.moves.isEmpty && store.placementUndo.visible.isEmpty)
     }
 }

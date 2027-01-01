@@ -58,11 +58,11 @@ pub async fn pick_path(
 
 #[cfg(target_os = "linux")]
 pub async fn save_file(
-    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
     name: &str,
     directory: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, String> {
-    linux::save_file(app, name, directory).await
+    linux::save_file(window, name, directory).await
 }
 
 #[cfg(target_os = "linux")]
@@ -929,7 +929,7 @@ mod linux {
     }
 
     pub async fn save_file(
-        app: &tauri::AppHandle,
+        window: &tauri::WebviewWindow,
         name: &str,
         directory: Option<PathBuf>,
     ) -> Result<Option<PathBuf>, String> {
@@ -938,7 +938,9 @@ mod linux {
             file_name: name.to_owned(),
             default_dir: resolve_starting_directory(directory.as_deref()),
         };
-        let (parent_id, guard) = export_parent_window(app, "main").await;
+        let app = window.app_handle();
+        let parent = window.label();
+        let (parent_id, guard) = export_parent_window(app, parent).await;
         let portal_result = portal_save(&parent_id, &spec).await;
         drop(guard);
         match portal_result {
@@ -948,7 +950,7 @@ mod linux {
                     error = %format!("{error:#}"),
                     "xdg-desktop-portal SaveFile unavailable; falling back to bounded GTK dialog"
                 );
-                gtk_save_fallback(app, "main", spec).await
+                gtk_save_fallback(app, parent, spec).await
             }
         }
     }

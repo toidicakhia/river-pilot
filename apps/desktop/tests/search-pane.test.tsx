@@ -47,7 +47,12 @@ let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 const openMatch = vi.fn();
 
-const inert: ThreadRowControls = { menu() {}, actions: () => null, rename: () => undefined };
+const inert: ThreadRowControls = {
+  openInWindow() {},
+  menu() {},
+  actions: () => null,
+  rename: () => undefined,
+};
 
 /** The sidebar's search box over its results, or the thread list when empty. */
 function Sidebar({
@@ -279,6 +284,7 @@ it('gives each thread row its sidebar menu, hover actions, and rename', async ()
           toolOutput={false}
           items={threads}
           controls={{
+            openInWindow() {},
             menu(id, x, y) {
               menu(id, x, y);
               setOpened(id);

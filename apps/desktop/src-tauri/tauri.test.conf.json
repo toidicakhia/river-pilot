@@ -6,7 +6,7 @@
         "default",
         {
           "identifier": "desktop-test",
-          "windows": ["main"],
+          "windows": ["main", "window-*"],
           "permissions": ["wdio:default", "wdio-webdriver:default"]
         }
       ]

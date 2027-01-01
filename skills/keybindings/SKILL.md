@@ -36,7 +36,8 @@ what changed, and point them to Settings → Keyboard for anything rejected.
 ## Actions
 
 - `new_thread` (app): New thread. Default `mod+n`.
-- `new_thread_dialog` (app): New thread with options. Default `mod+shift+n`.
+- `new_thread_dialog` (app): New thread with options. Default `mod+alt+n`.
+- `new_window` (app): New window. Default `mod+shift+n`.
 - `open_search` (app): Search threads. Default `mod+shift+f`.
 - `select_thread` (app): Select thread by number (1–9). Default unbound.
 - `go_to_tab` (app): Toggle tab 1–9 (selects the tab; pressing the active tab's number collapses the right panel or returns to chat). Default `mod+{n}`.

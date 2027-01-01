@@ -10,6 +10,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import { approvalAsk, ApprovalPanel, publicLinkOf } from './Approval';
 import { DestinationHeader } from './DestinationHeader';
 import { inboxSummary } from './destinations';
 import { Actions, Recommendation, recommendedOptions } from './hooks';
@@ -387,9 +388,21 @@ export const Inbox = memo(function Inbox({
                 </ThreadFiles>
               </DeclarerRepositories>
             )}
-            {item && item.kind === 'approval' && !item.request?.question && (
-              <ApprovalReply key={item.id} item={item} fail={fail} />
-            )}
+            {item &&
+              item.kind === 'approval' &&
+              !item.request?.question &&
+              // A public link is allowed only from its own card, which says what goes public.
+              (publicLinkOf(approvalAsk(item)) ? (
+                <ApprovalPanel
+                  key={item.id}
+                  threadId={item.threadId}
+                  items={[item]}
+                  fail={fail}
+                  takeFocus={false}
+                />
+              ) : (
+                <ApprovalReply key={item.id} item={item} fail={fail} />
+              ))}
           </section>
         )}
       </div>

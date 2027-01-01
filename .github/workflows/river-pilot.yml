@@ -1172,8 +1172,10 @@ jobs:
 
       - name: Rust tests
         # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung
-        # step ends instead of holding a runner for hours.
-        timeout-minutes: 45
+        # step ends instead of holding a runner for hours. Raised from 45m to 65m for suite-growth
+        # headroom (green `macos-26` runs already reach 36m25s, inside the 180m job limit); real
+        # test hangs are stopped by bounded waits in the tests, not by raising this limit.
+        timeout-minutes: 65
         env:
           RIVER_PILOT_PROVIDER_SIGNIN: openai
           RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile

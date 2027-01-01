@@ -587,6 +587,20 @@ const server = createServer((req, res) => {
       res.end();
       return;
     }
+    // "window stream fixture NAME" shows its first words, then the rest once
+    // gate window-NAME is released.
+    const streaming = prompt.match(/window stream fixture (\S+)/)?.[1];
+    if (streaming) {
+      const events = textEvents(`Streaming to ${streaming}, then finished ${streaming}.`);
+      const delta = events.find((event) => event.type === 'response.output_text.delta');
+      const rest = events.filter((event) => event.type !== delta.type);
+      sse(res, [...rest.slice(0, -1), { ...delta, delta: `Streaming to ${streaming}` }]);
+      if (!(await waitForGate(`window-${streaming}`, res))) return;
+      const end = { ...delta, delta: `, then finished ${streaming}.` };
+      sse(res, [end, rest.at(-1), completed()]);
+      res.end();
+      return;
+    }
     if (prompt === 'trace activity fixture') {
       if (!(await waitForGate('trace-activity', res))) return;
       sse(res, [...textEvents('Activity fixture complete.'), completed()]);

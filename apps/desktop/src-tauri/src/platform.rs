@@ -96,6 +96,15 @@ impl Events for TauriEvents {
         {
             compose.wake();
         }
+        // These ask one window to go somewhere: every window would.
+        if name == "river-pilot-open-project" {
+            crate::windows::project_opened(&self.app, name, payload);
+            return Ok(());
+        }
+        if name == "river-pilot-file-action" {
+            crate::windows::tell_active(&self.app, name, payload);
+            return Ok(());
+        }
         self.app
             .emit(name, payload)
             .with_context(|| format!("Emitting {name}"))
@@ -106,7 +115,7 @@ impl Events for TauriEvents {
 /// the questions and approvals waiting on the user across every host it
 /// shows; the daemon's own count is not used.
 pub fn set_badge(app: &AppHandle, count: Option<i64>) {
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(window) = crate::windows::active(app) else {
         return;
     };
     if let Err(error) = window.set_badge_count(count) {
@@ -300,8 +309,7 @@ fn linux_font_families(app: &AppHandle) -> Result<Vec<String>, String> {
     if !gtk::is_initialized_main_thread() {
         return Err("GTK is not initialized on the main thread".into());
     }
-    let context = app
-        .get_webview_window("main")
+    let context = crate::windows::active(app)
         .and_then(|window| window.gtk_window().ok())
         .map(|window| window.pango_context())
         .unwrap_or_else(|| gtk::Label::new(None).pango_context());
@@ -556,10 +564,9 @@ impl Platform for TauriPlatform {
     }
 
     fn window_focused(&self) -> bool {
-        self.app
-            .get_webview_window("main")
-            .and_then(|window| window.is_focused().ok())
-            .unwrap_or(false)
+        self.app.webview_windows().iter().any(|(label, window)| {
+            crate::windows::is_app(label) && window.is_focused().unwrap_or(false)
+        })
     }
 
     fn set_shared_daemon(&self, shared: bool) {

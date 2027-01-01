@@ -138,6 +138,7 @@ export const config = {
         './tests/sidebar-order.e2e.mjs',
         './tests/lost-create.e2e.mjs',
         './tests/split-view.e2e.mjs',
+        './tests/multi-window.e2e.mjs',
         './tests/workspace-pane.e2e.mjs',
         './tests/toggle-pane-full-tabs.e2e.mjs',
         './tests/workspace-view-menu.e2e.mjs',
@@ -169,6 +170,9 @@ export const config = {
     {
       browserName: 'tauri',
       'tauri:options': { application: process.env.RIVER_PILOT_TEST_BINARY },
+      // Pin the initial WebDriver session to `main`; without it, Tauri's
+      // HashMap-backed window list hands multi-window launches a random window.
+      'wdio:tauriServiceOptions': { windowLabel: 'main' },
     },
   ],
   logLevel: 'warn',
@@ -200,9 +204,12 @@ export const config = {
       );
       // Specs are written for three columns, which need 1,100 px, and zoom in
       // from there. A display smaller than the app's default window starts it
-      // narrower; a spec about a narrow window sizes it itself.
-      const size = await browser.getWindowSize();
-      if (size.width < 1440) await browser.setWindowSize(1440, size.height);
+      // narrower; a spec about a narrow window sizes it itself. A relaunch
+      // inspects the bounds the app restored, so leave its windows as opened.
+      if (!process.env.RIVER_PILOT_TEST_RELAUNCH) {
+        const size = await browser.getWindowSize();
+        if (size.width < 1440) await browser.setWindowSize(1440, size.height);
+      }
     }
     browser.overwriteCommand('refresh', async function (refresh) {
       const marker = `reload-${randomUUID()}`;
@@ -230,6 +237,8 @@ export const config = {
       !process.env.RIVER_PILOT_TEST_STARTUP_GATE &&
       !process.env.RIVER_PILOT_STARTUP_SCENARIO &&
       !process.env.RIVER_PILOT_TEST_LEGACY_STORE &&
+      // A relaunch keeps what the first launch left without refreshing.
+      !process.env.RIVER_PILOT_TEST_RELAUNCH &&
       // Reloading after automatic workspace creation skips the initial Appearance screen.
       !process.env.RIVER_PILOT_TEST_SPEC?.endsWith('/workspace-setup.e2e.mjs')
     ) {

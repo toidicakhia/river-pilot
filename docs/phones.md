@@ -33,6 +33,13 @@ portMapping = false    # off by default; set true to ask the router to forward t
   computer only where they can reach it directly: the same network, Tailscale
   or another VPN. With relays, a phone first connects through one, then
   usually finds a direct path; on strict networks it stays relayed.
+  A computer that its relay refuses, such as one that is full, leaves that
+  relay for an hour and uses another on the list. If all of them refuse,
+  they all stay on it, and the computer goes on trying. After a minute
+  without any relay, it tries those it left again early, at most once every
+  five minutes. A phone linked through the relay gives the silent link up
+  after 30 seconds, calls again and finds the computer: it knows all of its
+  relays.
 - **Lookup.** With `public` relays it defaults to `public` (n0's DNS);
   otherwise to `none`. The daemon publishes only its relay URL there, never
   its IP addresses. A phone uses lookup only to find which relay the

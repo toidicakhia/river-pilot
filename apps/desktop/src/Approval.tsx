@@ -1,6 +1,14 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import {
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from 'react';
 import {
   displayAudienceLabel,
+  formatBytes,
   isRemoteShareHost,
   useShareProviders,
   type ShareAudienceKind,
@@ -9,6 +17,7 @@ import {
 import { Actions, FileHost } from './hooks';
 import { InlineDiff } from './InlineDiff';
 import { LeftOutImages } from './ShareImages';
+import { fileSummary, keepFocus, PublicLinkFacts } from './SharePublic';
 import { focusElsewhereInPane } from './splitView';
 import type { Item } from './types';
 import { midDraft } from './waiting';
@@ -48,6 +57,10 @@ export type ApprovalAsk =
       audienceWidens?: boolean;
       approvalNote?: string;
       imagesLeftOut?: ShareImageLeftOut[];
+      /** Return declines. */
+      defaultDecline?: boolean;
+      /** A public snapshot. The host allows it only with the digest of what is shown here. */
+      publicLink?: { confirmLabel: string; digest: string; origin: string; file: string };
     }
   | {
       kind: 'team_share';
@@ -71,14 +84,6 @@ export type ApprovalAsk =
   | { kind: 'text'; text: string };
 
 const str = (value: unknown) => (typeof value === 'string' ? value : '');
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
-  if (bytes < 1024 * 1024 * 1024)
-    return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '')} GB`;
-}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -287,6 +292,8 @@ export function approvalAsk(item: Item): ApprovalAsk {
           : [];
       },
     );
+    const confirmLabel = str(args.confirmActionLabel);
+    const filename = str(args.filename);
     return {
       kind: 'share',
       target: targetRef,
@@ -308,6 +315,20 @@ export function approvalAsk(item: Item): ApprovalAsk {
       ...(audienceWidens ? { audienceWidens } : {}),
       ...(approvalNote ? { approvalNote } : {}),
       ...(imagesLeftOut.length > 0 ? { imagesLeftOut } : {}),
+      ...(args.defaultDecline === true ? { defaultDecline: true } : {}),
+      ...(confirmLabel && {
+        publicLink: {
+          confirmLabel,
+          digest: str(args.confirmationDigest),
+          origin: str(args.publicViewOrigin),
+          file: fileSummary({
+            // A file's own path, shown below, ends in its name.
+            filename: targetKind === 'file' && targetRef.endsWith(filename) ? '' : filename,
+            contentType: str(args.contentType),
+            sizeBytes: Number(rawSize) || 0,
+          }),
+        },
+      }),
     };
   }
   const teamShare = parseTeamShareAsk(item, name, args);
@@ -331,7 +352,10 @@ function title(ask: ApprovalAsk): string {
     return ask.edits.some((edit) => edit.before)
       ? 'Approval needed · edit a file'
       : 'Approval needed · write a file';
-  if (ask.kind === 'share') return 'Approval needed · share artifact';
+  if (ask.kind === 'share')
+    return ask.publicLink
+      ? 'Approval needed · create a public link'
+      : 'Approval needed · share artifact';
   if (ask.kind === 'team_share') {
     if (ask.action === 'resume_writes') {
       if (ask.targetKind === 'warp') return 'Approval needed · resume teammate messages on warp';
@@ -470,7 +494,9 @@ const RULES: Record<
         ? teamShareWhy(ask)
         : isTeamShareApprovalId(item.id) || isTeamShareApprovalId(item.request?.id)
           ? 'Sharing a thread or warp lets the selected teammates read or message it. Requires confirmation.'
-          : 'Sharing an artifact publishes it outside River Pilot and requires confirmation.',
+          : ask.kind === 'share' && ask.publicLink
+            ? 'An agent wants to share this. Nothing is uploaded unless you create the link.'
+            : 'Sharing an artifact publishes it outside River Pilot and requires confirmation.',
   },
 };
 
@@ -483,6 +509,10 @@ const ruleOf = (item: Item) =>
 /** One line for each rule a thread holds, for where the thread is described. */
 export const grantLines = (allowed: string[] = []) =>
   allowed.flatMap((rule) => (Object.hasOwn(RULES, rule) && RULES[rule].holds) || []);
+
+/** The public snapshot an approval would publish, if that is what it is for. */
+export const publicLinkOf = (ask: ApprovalAsk) =>
+  ask.kind === 'share' ? ask.publicLink : undefined;
 
 type Choice = 'once' | 'thread' | 'declined';
 const CHOSEN: Record<Choice, string> = {
@@ -821,6 +851,17 @@ function Asked({ ask, threadId, host }: { ask: ApprovalAsk; threadId: string; ho
         ))}
       </div>
     );
+  if (ask.kind === 'share' && ask.publicLink)
+    return (
+      <PublicLinkFacts
+        title={ask.title}
+        file={ask.publicLink.file}
+        path={ask.targetKind === 'file' ? ask.target : undefined}
+        origin={ask.publicLink.origin}
+      >
+        <LeftOutImages images={ask.imagesLeftOut ?? []} />
+      </PublicLinkFacts>
+    );
   if (ask.kind === 'share') {
     return <ShareApprovalDetails ask={ask} threadId={threadId} host={host} />;
   }
@@ -870,13 +911,16 @@ export function ApprovalPanel({
   const contextHost = useContext(FileHost);
   const effectiveHost = host ?? contextHost ?? undefined;
   const [choices, setChoices] = useState<Record<string, Choice>>({});
-  const allow = useRef<HTMLButtonElement>(null);
+  /** The button Return presses: the one that allows, or Decline where that is safer. */
+  const initial = useRef<HTMLButtonElement>(null);
+  /** Whether the last answer was to a public link's request. */
+  const answeredPublic = useRef(false);
   const open = items.find((item) => !(item.id in choices));
   const answered = items.filter((item) => item.id in choices);
   const waiting = items.length - answered.length - 1;
   const openId = open?.id;
   useEffect(() => {
-    const button = allow.current;
+    const button = initial.current;
     // A draft in progress keeps the keyboard: Return there must not allow anything.
     // Checked at each move, not once, since a refused choice reopens a request
     // after the user may have started typing.
@@ -885,6 +929,7 @@ export function ApprovalPanel({
   }, [openId, takeFocus]);
 
   function respond(item: Item, choice: Choice) {
+    const link = publicLinkOf(approvalAsk(item));
     setChoices((current) => ({ ...current, [item.id]: choice }));
     actions
       .act({
@@ -892,7 +937,7 @@ export function ApprovalPanel({
         id: threadId,
         request: item.request?.id ?? item.id,
         allow: choice !== 'declined',
-        answers: {},
+        answers: choice === 'once' && link ? { confirmationDigest: link.digest } : {},
         ...(choice === 'thread' && { for_thread: true as const }),
       })
       .catch((error: unknown) => {
@@ -903,13 +948,64 @@ export function ApprovalPanel({
       });
   }
 
+  /**
+   * The second click of a double-click is for the request that was here before. It answers
+   * nothing before or after a public link's, whose buttons are in another order, and
+   * leaves the focus where the request starts.
+   */
+  function answer(event: MouseEvent, item: Item, choice: Choice) {
+    const isPublic = Boolean(publicLinkOf(approvalAsk(item)));
+    if (event.detail > 1 && (isPublic || answeredPublic.current)) {
+      initial.current?.focus({ preventScroll: true });
+      return;
+    }
+    answeredPublic.current = isPublic;
+    respond(item, choice);
+  }
+
   const ask = open && approvalAsk(open);
   const rule = open && ruleOf(open);
+  const publicLink = ask && publicLinkOf(ask);
+  const startsOnDecline = ask?.kind === 'share' && ask.defaultDecline === true;
+  const start = {
+    ref: initial,
+    // Only a fresh Return answers: a held one would answer the queue behind this
+    // approval, and Space is what a message begun here would type first.
+    onKeyDown: (event: KeyboardEvent) => {
+      if ((event.key === 'Enter' && event.repeat) || event.key === ' ') event.preventDefault();
+    },
+    onKeyUp: (event: KeyboardEvent) => {
+      if (event.key === ' ') event.preventDefault();
+    },
+  };
+  // Keyed, so that focus never stays on a button that comes to mean something else.
+  const decline = open && (
+    <button
+      key="decline"
+      type="button"
+      {...(startsOnDecline && start)}
+      onClick={(event) => {
+        answer(event, open, 'declined');
+      }}
+    >
+      Decline
+      {startsOnDecline && <kbd className="approval-key" aria-hidden="true" />}
+    </button>
+  );
+  const reason = rule && open && ask && (
+    <p className="approval-reason">
+      {typeof rule.why === 'function' ? rule.why(ask, open) : rule.why}
+    </p>
+  );
   return (
     <section className="approval-panel" aria-label="Pending approvals">
       {answered.map((item) => (
         <p key={item.id} className="approval-answered">
-          <span>{CHOSEN[choices[item.id]]}</span>
+          <span>
+            {choices[item.id] === 'once' && publicLinkOf(approvalAsk(item))
+              ? 'Public link allowed'
+              : CHOSEN[choices[item.id]]}
+          </span>
           <code>{summary(approvalAsk(item))}</code>
         </p>
       ))}
@@ -919,51 +1015,35 @@ export function ApprovalPanel({
             <span className="approval-indicator" aria-hidden="true" />
             {title(ask)}
           </h2>
+          {publicLink && reason}
           <Asked ask={ask} threadId={threadId} host={effectiveHost} />
-          {rule && (
-            <p className="approval-reason">
-              {typeof rule.why === 'function' ? rule.why(ask, open) : rule.why}
-            </p>
-          )}
+          {!publicLink && reason}
           <div className="approval-actions">
+            {startsOnDecline && decline}
             <button
-              ref={allow}
+              key={publicLink ? `publish-${open.id}` : 'allow'}
               type="button"
-              className="primary"
-              // Only a fresh Return allows: a held one would answer the queue behind this
-              // approval, and Space is what a message begun here would type first.
-              onKeyDown={(event) => {
-                if ((event.key === 'Enter' && event.repeat) || event.key === ' ')
-                  event.preventDefault();
-              }}
-              onKeyUp={(event) => {
-                if (event.key === ' ') event.preventDefault();
-              }}
-              onClick={() => {
-                respond(open, 'once');
+              className={startsOnDecline ? undefined : 'primary'}
+              {...(!startsOnDecline && start)}
+              {...(publicLink && { onMouseDown: keepFocus })}
+              onClick={(event) => {
+                answer(event, open, 'once');
               }}
             >
-              Allow once
-              <kbd className="approval-key" aria-hidden="true" />
+              {publicLink?.confirmLabel ?? 'Allow once'}
+              {!startsOnDecline && <kbd className="approval-key" aria-hidden="true" />}
             </button>
             {forThread && rule?.always && (
               <button
                 type="button"
-                onClick={() => {
-                  respond(open, 'thread');
+                onClick={(event) => {
+                  answer(event, open, 'thread');
                 }}
               >
                 {rule.always}
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                respond(open, 'declined');
-              }}
-            >
-              Decline
-            </button>
+            {!startsOnDecline && decline}
           </div>
         </div>
       )}

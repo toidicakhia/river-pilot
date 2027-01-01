@@ -292,7 +292,7 @@ thread's host and its round trip. The chip opens the status board's host
 table: every host with its round trip and thread counts. Settings → Hosts,
 one click from there, reconnects a host or makes it the default.
 
-`⌘N` creates a thread on the default host at once; `⌘⇧N` opens the dialog,
+`⌘N` creates a thread on the default host at once; `⌘⌥N` opens the dialog,
 which has a host segment; `⌘;` opens the host menu.
 
 ## Models on other hosts

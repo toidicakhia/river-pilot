@@ -17,7 +17,7 @@
 //! uploads before any filesystem I/O runs.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -532,19 +532,22 @@ impl<C: Clone + PartialEq> DragState<C> {
 
 struct DropController {
     app: tauri::AppHandle,
+    /// The window whose web view this is, which hears of its drags.
+    window: String,
     state: DragState<gdk::DragContext>,
 }
 
 impl DropController {
-    fn new(app: tauri::AppHandle) -> Self {
+    fn new(app: tauri::AppHandle, window: String) -> Self {
         Self {
             app,
+            window,
             state: DragState::new(),
         }
     }
 
     fn emit(&self, payload: LinuxFileDrop) {
-        if let Err(error) = self.app.emit(EVENT, payload) {
+        if let Err(error) = self.app.emit_to(&self.window, EVENT, payload) {
             error!(%error, "forwarding a Linux file drag event to the page");
         }
     }
@@ -562,20 +565,25 @@ impl DropController {
 }
 
 thread_local! {
-    /// The main web view's GTK3 drag controller, touched only on the GTK main thread.
-    static MAIN_CONTROLLER: RefCell<Weak<RefCell<DropController>>> = const { RefCell::new(Weak::new()) };
+    /// Each app window's GTK3 drag controller by its label, touched only on the GTK main thread.
+    static CONTROLLERS: RefCell<HashMap<String, Weak<RefCell<DropController>>>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Connects GTK3 drag-and-drop listeners to the main window's web view so
 /// local file drags reach the page as DOM file drops.
 pub fn forward(window: &tauri::WebviewWindow) -> Result<()> {
     let app = window.app_handle().clone();
+    let label = window.label().to_owned();
     window
         .with_webview(move |webview| {
             let view = webview.inner();
-            let controller = Rc::new(RefCell::new(DropController::new(app)));
-            MAIN_CONTROLLER.with(|slot| {
-                *slot.borrow_mut() = Rc::downgrade(&controller);
+            let controller = Rc::new(RefCell::new(DropController::new(app, label.clone())));
+            CONTROLLERS.with(|controllers| {
+                let mut controllers = controllers.borrow_mut();
+                // Those of windows since closed went with their web views.
+                controllers.retain(|_, controller| controller.strong_count() > 0);
+                controllers.insert(label, Rc::downgrade(&controller));
             });
 
             {
@@ -637,8 +645,19 @@ pub fn forward(window: &tauri::WebviewWindow) -> Result<()> {
                             let success = !paths.is_empty() || !fallback_uris.is_empty();
                             context.drag_finish(success, false, time);
                             if !paths.is_empty() {
-                                let app = controller.borrow().app.clone();
-                                emit_drop_immediately(&app, Some(drop_id), paths, x, y, width);
+                                let (app, window) = {
+                                    let controller = controller.borrow();
+                                    (controller.app.clone(), controller.window.clone())
+                                };
+                                emit_drop_immediately(
+                                    &app,
+                                    &window,
+                                    Some(drop_id),
+                                    paths,
+                                    x,
+                                    y,
+                                    width,
+                                );
                             } else {
                                 controller.borrow().emit(LinuxFileDrop::DropCancel {
                                     drop_id,
@@ -742,11 +761,14 @@ pub fn forward(window: &tauri::WebviewWindow) -> Result<()> {
                                     fallback_uris: Vec::new(),
                                 });
                             }
-                            let app = controller.borrow().app.clone();
+                            let (app, window) = {
+                                let controller = controller.borrow();
+                                (controller.app.clone(), controller.window.clone())
+                            };
                             // Returning `true` stops WebKitGTK's `connect_after` drop handler,
                             // so this bridge owns finishing the GTK drag context unconditionally.
                             context.drag_finish(true, false, time);
-                            emit_drop_immediately(&app, None, paths, x, y, width);
+                            emit_drop_immediately(&app, &window, None, paths, x, y, width);
                             true
                         }
                         DropEffect::RequestData {
@@ -790,10 +812,11 @@ pub fn set_linux_file_drop_accepted(
     window: tauri::WebviewWindow,
     accepted: bool,
 ) -> std::result::Result<(), String> {
+    let label = window.label().to_owned();
     window
         .with_webview(move |_| {
-            MAIN_CONTROLLER.with(|slot| {
-                if let Some(controller) = slot.borrow().upgrade() {
+            CONTROLLERS.with(|controllers| {
+                if let Some(controller) = controllers.borrow().get(&label).and_then(Weak::upgrade) {
                     controller.borrow_mut().set_accepted(accepted);
                 }
             });
@@ -832,6 +855,7 @@ pub fn discard_dropped_files(token: String, dropped: tauri::State<'_, DroppedFil
 /// filesystem stat/open/read work runs.
 fn emit_drop_immediately(
     app: &tauri::AppHandle,
+    window: &str,
     drop_id: Option<String>,
     paths: Vec<PathBuf>,
     x: f64,
@@ -846,12 +870,13 @@ fn emit_drop_immediately(
             },
             None => LinuxFileDrop::Leave,
         };
-        let _ = app.emit(EVENT, fallback);
+        let _ = app.emit_to(window, EVENT, fallback);
         return;
     }
     let files = metadata_from_paths(&paths);
     let token = app.state::<DroppedFiles>().insert(paths);
-    if let Err(error) = app.emit(
+    if let Err(error) = app.emit_to(
+        window,
         EVENT,
         LinuxFileDrop::Drop {
             drop_id,

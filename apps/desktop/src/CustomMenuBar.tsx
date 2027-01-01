@@ -156,6 +156,11 @@ export const CustomMenuBar = memo(function CustomMenuBar({
             run: newThreadDialog,
           },
           {
+            label: 'New Window',
+            shortcut: key('new_window'),
+            run: () => send('new_window'),
+          },
+          {
             label: 'Import Sessions…',
             shortcut: key('import_sessions'),
             run: importSessions,

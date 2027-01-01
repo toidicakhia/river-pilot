@@ -158,6 +158,7 @@ function makeMenuHost(patch: Partial<ThreadMenuHost> = {}): ThreadMenuHost {
     toggleUnread: vi.fn(),
     closeSplitPane: vi.fn(),
     openSideBySide: vi.fn(),
+    openInWindow: vi.fn(),
     rename: vi.fn(),
     place: vi.fn(async () => {}),
     finish: vi.fn(async () => {}),

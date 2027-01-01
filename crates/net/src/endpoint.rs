@@ -27,7 +27,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use iroh::{
-    EndpointAddr, EndpointId, RelayMode, SecretKey,
+    EndpointAddr, EndpointId, RelayConfig, RelayMode, SecretKey,
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
     dns::{DnsResolver, FallbackMode},
     endpoint::{
@@ -52,6 +52,7 @@ use crate::{
     },
     close::{Close, CloseCode},
     paths::{self, PathKind, Usage},
+    refused,
     settings::{Connections, Listen, Relays},
 };
 
@@ -1178,6 +1179,9 @@ pub struct Endpoint {
     shared: Arc<Shared>,
     /// The accept loop, until [`Endpoint::close`] has waited for it.
     accepting: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The list iroh uses, as it changes.
+    #[cfg(test)]
+    pub(crate) relay_map: Option<iroh::RelayMap>,
     /// Its claim on its id, until it closes or drops.
     identity: Mutex<Option<Identity>>,
     /// Sockets the settings asked for that it could not bind.
@@ -1311,8 +1315,9 @@ impl Endpoint {
         // An explicit relay map, never iroh's default, which follows
         // `IROH_FORCE_STAGING_RELAYS`. Runtime env overrides remain strictly
         // opt-in; unset, `resolved` preserves `settings` verbatim.
-        builder = builder.relay_mode(match resolved.relays.map() {
-            Some(map) => RelayMode::Custom(map),
+        let relay_map = resolved.relays.map();
+        builder = builder.relay_mode(match &relay_map {
+            Some(map) => RelayMode::Custom(map.clone()),
             None => RelayMode::Disabled,
         });
         if let Some(pkarr) = resolved.lookup.pkarr_url() {
@@ -1365,11 +1370,17 @@ impl Endpoint {
         for socket in &missing {
             warn!(%socket, "the endpoint could not listen here; its port may be taken");
         }
-        let accepting = tokio::spawn(accept(inner.clone(), shared.clone()));
+        // In the settings' order, in which the log counts them.
+        let relays = resolved.relays.urls().into_iter();
+        let relays = relays.filter_map(|url| relay_map.as_ref()?.get(&url));
+        let relays = relays.collect();
+        let accepting = tokio::spawn(accept(inner.clone(), shared.clone(), relays));
         Ok(Self {
             inner,
             shared,
             accepting: Mutex::new(Some(accepting)),
+            #[cfg(test)]
+            relay_map,
             identity: Mutex::new(Some(identity)),
             missing,
             #[cfg(feature = "test-support")]
@@ -1868,7 +1879,7 @@ fn bind_addresses(
 }
 
 /// Takes connections until the endpoint closes.
-async fn accept(inner: iroh::Endpoint, shared: Arc<Shared>) {
+async fn accept(inner: iroh::Endpoint, shared: Arc<Shared>, relays: Vec<Arc<RelayConfig>>) {
     struct AcceptDone(Arc<Shared>);
     impl Drop for AcceptDone {
         fn drop(&mut self) {
@@ -1881,10 +1892,19 @@ async fn accept(inner: iroh::Endpoint, shared: Arc<Shared>) {
     let endpoint = inner;
     let mut closing = shared.closing.subscribe();
     let mut connections = JoinSet::new();
+    let leaves = refused::leave(
+        endpoint.clone(),
+        relays,
+        refused::LEFT_FOR,
+        refused::PAUSE,
+        refused::ALONE_FOR,
+    );
+    tokio::pin!(leaves);
     loop {
         tokio::select! {
             biased;
             _ = closing.wait_for(Option::is_some) => break,
+            never = &mut leaves => match never {},
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {

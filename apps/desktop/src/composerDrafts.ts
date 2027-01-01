@@ -59,6 +59,8 @@ const stored = new Map<string, StoredDraft>();
 const drafts = new Map<string, ComposerDraft>();
 const unsaved = new Map<string, { draft: StoredDraft; timer: ReturnType<typeof setTimeout> }>();
 const saving = new Map<string, Promise<void>>();
+/** The revision of each thread's latest edit in this window. */
+const edited = new Map<string, number>();
 const scrolls = new Map<string, { patch: ThreadPatch; save: Save }>();
 /** Each thread's newest reading position owns its wait for the thread's host; a newer one ends it. */
 const scrollWaits = new Map<string, AbortController>();
@@ -125,13 +127,46 @@ function nextRev(): number {
   return lastRev;
 }
 
-/** Seeds the composer with the drafts the compose store holds; call before the first render. */
+/**
+ * Seeds the composer with the drafts the compose store holds; call before the
+ * first render. Another window's edit may have come first (`adoptDraft`), older
+ * or newer than what was read: the newest of each is what shows.
+ */
 export function loadDrafts(saved: readonly StoredDraft[]) {
   for (const kept of saved) {
-    const draft = { ...kept, text: withoutPictureLinks(kept.text, kept.attachments ?? []) };
-    stored.set(draft.threadId, draft);
-    lastRev = Math.max(lastRev, draft.rev);
+    const id = kept.threadId;
+    if (drafts.has(id)) {
+      adoptDraft({ ...kept, attachments: kept.attachments ?? [] });
+      continue;
+    }
+    const known = stored.get(id);
+    if (known && known.rev >= kept.rev) continue;
+    stored.set(id, { ...kept, text: withoutPictureLinks(kept.text, kept.attachments ?? []) });
+    lastRev = Math.max(lastRev, kept.rev);
   }
+}
+
+/**
+ * Takes what another window left in a thread's composer, unless this one was
+ * edited since: the newest edit on this machine is the one every window shows.
+ */
+export function adoptDraft(kept: StoredDraft) {
+  const id = kept.threadId;
+  if ((edited.get(id) ?? 0) > kept.rev || (stored.get(id)?.rev ?? 0) >= kept.rev) return;
+  const pending = unsaved.get(id);
+  if (pending) {
+    clearTimeout(pending.timer);
+    unsaved.delete(id);
+  }
+  const draft = { ...kept, text: withoutPictureLinks(kept.text, kept.attachments) };
+  lastRev = Math.max(lastRev, kept.rev);
+  const before = drafts.get(id) ?? stored.get(id);
+  stored.set(id, draft);
+  // Told as a change from what it showed, whether or not its thread was opened here.
+  if (before) drafts.set(id, before);
+  setDraft(id, { ...drafts.get(id), text: draft.text, attachments: draft.attachments });
+  notifyThread(id);
+  notifyOrphans(id);
 }
 
 /** The composer contents for `id` this machine holds, opened or not. */
@@ -281,8 +316,10 @@ export function updateComposerDraft(
 function schedule(id: string, draft: ComposerDraft, fail: (error: unknown) => void) {
   const previous = unsaved.get(id);
   if (previous) clearTimeout(previous.timer);
+  const rev = nextRev();
+  edited.set(id, rev);
   const entry = {
-    draft: { threadId: id, text: draft.text, attachments: draft.attachments, rev: nextRev() },
+    draft: { threadId: id, text: draft.text, attachments: draft.attachments, rev },
     timer: setTimeout(() => void flushThread(id).catch(fail), DRAFT_SAVE_MS),
   };
   unsaved.set(id, entry);
@@ -390,6 +427,14 @@ export async function discardDraft(id: string, rev: number): Promise<boolean> {
 export function sendRev(): number {
   return nextRev();
 }
+
+/**
+ * The revision that sending what `id`'s message box now holds empties it at:
+ * just past the newest edit it shows, however long the send then waits. One
+ * made since, here or in another window, is not in the message and stays.
+ */
+export const sentRev = (id: string): number =>
+  Math.max(edited.get(id) ?? 0, stored.get(id)?.rev ?? 0) + 1;
 
 /**
  * Empties the composer once its message is safe in the outbox, unless it

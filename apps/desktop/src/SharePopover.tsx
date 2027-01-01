@@ -18,6 +18,7 @@ import {
   displayAudienceLabel,
   forgetRemovedProviderShares,
   isPrivateThread,
+  isPublicSnapshot,
   PEER_ARTIFACT_SHARES_CAPABILITY,
   providerAudiences,
   refreshShareProviders,
@@ -57,12 +58,21 @@ import {
   ShareImagePicker,
   useSharePreview,
 } from './ShareImages';
+import {
+  publicCheckLabel,
+  PublicLinkConfirm,
+  PublicLinkOffer,
+  PublicLinkStatus,
+  PublicSection,
+  revokeStall,
+} from './SharePublic';
 import type { SettingTarget } from './settingsIndex';
 
 const POPOVER_EDGE = 8;
 const COPIED_RESET_MS = 2_000;
 const REVOKE_NOTE = "Stops future access immediately; already-downloaded copies aren't affected.";
 const PENDING_PUBLISH_NOTE = 'Publishing link…';
+const PUBLIC_LINKS_OFF = 'Public links aren’t available right now.';
 const PENDING_REVOKE_NOTE = 'Revoking… the link may stay reachable until this finishes.';
 const FORGET_REMOVED_PROVIDER_WARNING =
   'Remote copies may still be online and must be deleted at the provider.';
@@ -237,6 +247,7 @@ export function ShareTrigger({
 
   const {
     share: activeShare,
+    publicShare,
     loaded: shareLoaded,
     loading: shareLoading,
     error: shareError,
@@ -311,7 +322,7 @@ export function ShareTrigger({
   const buttonClasses = [
     buttonClassName,
     'share-trigger-button',
-    isActive || isPendingPublish || isPendingRevoke || open ? 'active' : '',
+    isActive || isPendingPublish || isPendingRevoke || publicShare || open ? 'active' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -332,7 +343,15 @@ export function ShareTrigger({
         ? 'Shared (Live sync on) — copy or manage'
         : isActive
           ? 'Shared link — copy or manage'
-          : `Share ${targetKind} link`;
+          : publicShare
+            ? publicShare.state === 'active'
+              ? 'Public link — copy or manage'
+              : publicShare.state !== 'pending_revoke'
+                ? 'Public link — check status'
+                : publicShare.revokeError
+                  ? 'Public link — not revoked yet'
+                  : 'Public link — being revoked'
+            : `Share ${targetKind} link`;
 
   return (
     <span className="share-trigger-group">
@@ -364,6 +383,7 @@ export function ShareTrigger({
           cwd={cwd}
           title={title}
           activeShare={canForward ? activeShare : undefined}
+          publicShare={canForward ? publicShare : undefined}
           shareLoaded={canForward ? shareLoaded : true}
           shareLoading={canForward ? shareLoading : false}
           shareError={canForward ? shareError : ''}
@@ -391,6 +411,8 @@ export interface SharePopoverProps {
   cwd?: string;
   title: string;
   activeShare: ArtifactShare | undefined;
+  /** The artifact's public snapshot, managed apart from `activeShare`. */
+  publicShare?: ArtifactShare;
   shareLoaded: boolean;
   shareLoading: boolean;
   shareError?: string;
@@ -415,6 +437,7 @@ export function SharePopover({
   cwd,
   title,
   activeShare,
+  publicShare,
   shareLoaded,
   shareLoading,
   shareError = '',
@@ -442,11 +465,18 @@ export function SharePopover({
   const remoteHostName = resolvedMode.kind === 'local' ? '' : resolvedMode.name;
 
   const {
-    providers,
+    providers: allProviders,
     loaded: providersLoaded,
     loading: providersLoading,
     error: providersError,
-  } = useShareProviders({ host: scopedHost, threadId, epoch: hostEpoch, enabled: canForward });
+  } = useShareProviders({
+    host: scopedHost,
+    threadId,
+    epoch: hostEpoch,
+    enabled: canForward,
+    publicSnapshots: true,
+  });
+  const providers = allProviders.filter((provider) => !provider.publicPolicy);
 
   // Refresh the target's share status on every popover open so snapshot edits
   // immediately surface "Update link" without waiting for an event.
@@ -461,12 +491,16 @@ export function SharePopover({
   const [emailsDraft, setEmailsDraft] = useState('');
   const [creating, setCreating] = useState(false);
   const [updating, setUpdating] = useState(false);
-  const [copying, setCopying] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copying, setCopying] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  const [isConfirmingPublic, setIsConfirmingPublic] = useState(false);
+  const [showsOtherWays, setShowsOtherWays] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [signInMessage, setSignInMessage] = useState('');
-  const [revokedNotice, setRevokedNotice] = useState(false);
+  const [revoked, setRevoked] = useState<'private' | 'public'>();
   const [error, setError] = useState('');
+  /** Why no public link was created, apart from what went wrong with another link meanwhile. */
+  const [refusal, setRefusal] = useState('');
 
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -499,6 +533,17 @@ export function SharePopover({
     );
     focusPopup(dialog, focusable);
   }, []);
+  // However the confirmation goes, the focus it had goes with it.
+  useEffect(() => {
+    if (!isConfirmingPublic) return;
+    const dialog = popoverRef.current;
+    return () => {
+      if (document.activeElement === document.body) dialog?.focus({ preventScroll: true });
+      // Why it closed is said last, below everything else there is to share with.
+      const why = dialog?.querySelector(':scope > [role="alert"]:last-child');
+      why?.scrollIntoView?.({ block: 'nearest' });
+    };
+  }, [isConfirmingPublic]);
 
   useLayoutEffect(() => {
     const element = popoverRef.current;
@@ -537,7 +582,9 @@ export function SharePopover({
   );
   const allUnconfigured = providers.length > 0 && unconfiguredProviders.length === providers.length;
   const coldLoading =
-    !activeShare && ((!providersLoaded && providersLoading) || (!shareLoaded && shareLoading));
+    !activeShare &&
+    !publicShare &&
+    ((!providersLoaded && providersLoading) || (!shareLoaded && shareLoading));
 
   const matchingProvider = activeShare
     ? providers.find((provider) => provider.id === activeShare.provider)
@@ -597,21 +644,21 @@ export function SharePopover({
   const copyLink = useCallback(
     (url: string) => {
       setError('');
-      setCopying(true);
+      setCopying(url);
       clearCopiedTimer();
       void copyText(url)
         .then(() => {
           if (!mountedRef.current) return;
-          setCopying(false);
-          setCopied(true);
+          setCopying(null);
+          setCopied(url);
           copiedTimerRef.current = setTimeout(() => {
-            if (mountedRef.current) setCopied(false);
+            if (mountedRef.current) setCopied(null);
           }, COPIED_RESET_MS);
         })
         .catch((err: unknown) => {
           if (!mountedRef.current) return;
-          setCopying(false);
-          setCopied(false);
+          setCopying(null);
+          setCopied(null);
           setError(errorText(err));
         });
     },
@@ -669,7 +716,7 @@ export function SharePopover({
       return;
     }
     setError('');
-    setRevokedNotice(false);
+    setRevoked(undefined);
     setCreating(true);
     const liveSync = effectiveProvider.capabilities.liveUpdates ? liveSyncDraft : false;
     void createArtifactShare({
@@ -725,21 +772,28 @@ export function SharePopover({
     });
   };
 
-  const handleRevoke = () => {
-    if (!activeShare || activeShare.state !== 'active') return;
+  const handleRevoke = (share: ArtifactShare) => {
+    if (share.state !== 'active' && share.state !== 'submitted_pending') return;
     setError('');
-    void revokeArtifactShare(activeShare, threadId)
+    void revokeArtifactShare(share, threadId)
       .then((result) => {
         if (!mountedRef.current) return;
         if (result.state === 'revoked') {
           clearCopiedTimer();
-          setCopied(false);
-          setRevokedNotice(true);
+          setCopied(null);
+          setRevoked(isPublicSnapshot(share) ? 'public' : 'private');
         }
       })
       .catch((err: unknown) => {
         if (mountedRef.current) setError(errorText(err));
       });
+  };
+
+  const handleReviewPublic = () => {
+    setError('');
+    setRefusal('');
+    setRevoked(undefined);
+    setIsConfirmingPublic(true);
   };
 
   const handleRetryProviders = () => {
@@ -758,7 +812,6 @@ export function SharePopover({
   const isPublishing = activeShare?.state === 'pending_publish';
   const isBusyState = isRevoking || isPublishing;
   const showActiveLive = activeShare?.state === 'active' && activeShare.liveSync;
-  const safeActiveUrl = activeShare ? safeWebUrl(activeShare.url) : undefined;
   const loadError =
     providersError && !providersLoaded
       ? providersError
@@ -766,25 +819,95 @@ export function SharePopover({
         ? shareError
         : '';
 
+  // One that does not say where it hosts is not offered: the user could not be told.
+  const publicProvider = allProviders.find(
+    ({ publicPolicy: policy, status }) =>
+      previewSupported &&
+      policy?.publishEnabled &&
+      policy.publicViewOrigin &&
+      status.kind === 'ready',
+  );
+  const publicTarget = { host: scopedHost, threadId, targetKind, targetRef, cwd, title };
+  // Listed by now, if only to be revoked, or no longer possible: nothing is left to confirm.
+  if (isConfirmingPublic && (publicShare || !publicProvider)) {
+    setIsConfirmingPublic(false);
+    if (!publicProvider && !refusal) setRefusal(PUBLIC_LINKS_OFF);
+  }
+  const canShareOtherwise = Boolean(publicShare) && !activeShare && providers.length > 0;
+  /** Only the public snapshot is shown: it is all there is, or the user has not asked for more. */
+  const showsOnlyPublic =
+    !activeShare &&
+    (publicShare
+      ? !canShareOtherwise || !showsOtherWays
+      : providers.length === 0 && Boolean(publicProvider));
+
+  const urlRow = (share: ArtifactShare) => {
+    const isBusy = share.state !== 'active';
+    return (
+      <div className="share-url-row">
+        <input
+          type="text"
+          className="share-url-input"
+          readOnly
+          aria-label="Share link"
+          value={share.url}
+          onFocus={(event) => event.currentTarget.select()}
+        />
+        {safeWebUrl(share.url) && !isBusy && (
+          <button
+            type="button"
+            className="share-url-open"
+            aria-label="Open shared link"
+            title="Open shared link"
+            onClick={() => handleOpenLink(share.url)}
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path
+                d="M9.5 2.5h4v4M13.3 2.7 7.8 8.2M12.5 8.8v3.7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.7"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        )}
+        <button
+          type="button"
+          className="primary"
+          disabled={isBusy || !share.url || copying === share.url}
+          onClick={() => copyLink(share.url)}
+        >
+          {copying === share.url ? 'Copying…' : copied === share.url ? 'Copied' : 'Copy link'}
+        </button>
+      </div>
+    );
+  };
+
   return createPortal(
     <div
       ref={popoverRef}
       className="share-popover"
       role="dialog"
-      aria-label="Share artifact"
+      aria-label={isConfirmingPublic ? 'Create a public link?' : 'Share artifact'}
       tabIndex={-1}
     >
       <div className="share-popover-header">
         <h3 className="share-popover-title">
           {!canForward
             ? 'Share'
-            : isRevoking
-              ? 'Revoking link'
-              : isPublishing
-                ? 'Publishing link'
-                : activeShare
-                  ? 'Shared link'
-                  : 'Share'}
+            : isConfirmingPublic
+              ? 'Create a public link?'
+              : publicShare && showsOnlyPublic
+                ? 'Public link'
+                : isRevoking
+                  ? 'Revoking link'
+                  : isPublishing
+                    ? 'Publishing link'
+                    : activeShare
+                      ? 'Shared link'
+                      : 'Share'}
         </h3>
         {showActiveLive && <LiveShareBadge />}
       </div>
@@ -799,6 +922,17 @@ export function SharePopover({
                 : `Ask the agent on ${remoteHostName} to share this`}
           </p>
         </div>
+      ) : isConfirmingPublic && publicProvider ? (
+        <PublicLinkConfirm
+          provider={publicProvider}
+          target={publicTarget}
+          refusal={refusal}
+          onRefusal={setRefusal}
+          onClose={() => {
+            setRefusal('');
+            setIsConfirmingPublic(false);
+          }}
+        />
       ) : coldLoading ? (
         <div className="share-loading" role="status">
           <span className="share-spinner" aria-hidden="true" />
@@ -829,44 +963,7 @@ export function SharePopover({
             </p>
           )}
 
-          <div className="share-url-row">
-            <input
-              type="text"
-              className="share-url-input"
-              readOnly
-              aria-label="Share link"
-              value={activeShare.url}
-              onFocus={(event) => event.currentTarget.select()}
-            />
-            {safeActiveUrl && !isBusyState && (
-              <button
-                type="button"
-                className="share-url-open"
-                aria-label="Open shared link"
-                title="Open shared link"
-                onClick={() => handleOpenLink(activeShare.url)}
-              >
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-                  <path
-                    d="M9.5 2.5h4v4M13.3 2.7 7.8 8.2M12.5 8.8v3.7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.7"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.4"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              </button>
-            )}
-            <button
-              type="button"
-              className="primary"
-              disabled={isBusyState || !activeShare.url || copying}
-              onClick={() => copyLink(activeShare.url)}
-            >
-              {copying ? 'Copying…' : copied ? 'Copied' : 'Copy link'}
-            </button>
-          </div>
+          {urlRow(activeShare)}
 
           {activeShare.state === 'active' && previewAlert}
 
@@ -979,7 +1076,7 @@ export function SharePopover({
                 type="button"
                 className="share-revoke-button"
                 disabled={isBusyState}
-                onClick={handleRevoke}
+                onClick={() => handleRevoke(activeShare)}
               >
                 {isRevoking ? 'Revoking…' : 'Revoke'}
               </button>
@@ -1001,7 +1098,7 @@ export function SharePopover({
             </button>
           </div>
         </div>
-      ) : providers.length === 0 || allUnconfigured ? (
+      ) : showsOnlyPublic ? null : providers.length === 0 || allUnconfigured ? (
         <div className="share-setup-card">
           {providers.length === 0 ? (
             <p className="share-setup-hint">
@@ -1033,9 +1130,9 @@ export function SharePopover({
         </div>
       ) : (
         <>
-          {revokedNotice && (
+          {revoked && (
             <p className="share-status-note" role="status">
-              Link revoked.
+              {revoked === 'public' ? 'Public link revoked.' : 'Link revoked.'}
             </p>
           )}
 
@@ -1244,11 +1341,45 @@ export function SharePopover({
         </>
       )}
 
-      {error && (
-        <p className="share-error" role="alert">
-          {error}
-        </p>
+      {canForward && !coldLoading && publicShare && (
+        <PublicSection isApart={!showsOnlyPublic}>
+          <PublicLinkStatus
+            key={publicShare.id}
+            share={publicShare}
+            computer={remoteHostName}
+            onRevoke={() => handleRevoke(publicShare)}
+          >
+            {urlRow(publicShare)}
+          </PublicLinkStatus>
+          {canShareOtherwise && !showsOtherWays && (
+            <button
+              type="button"
+              className="share-other-ways"
+              onClick={() => setShowsOtherWays(true)}
+            >
+              Other ways to share
+            </button>
+          )}
+        </PublicSection>
       )}
+      {canForward && !coldLoading && !publicShare && !isConfirmingPublic && !loadError && (
+        <PublicLinkOffer
+          target={publicTarget}
+          isApart={!showsOnlyPublic}
+          isRevoked={revoked === 'public' && (Boolean(activeShare) || showsOnlyPublic)}
+          onReview={publicProvider ? handleReviewPublic : undefined}
+        />
+      )}
+
+      {!isConfirmingPublic &&
+        [error, publicProvider && refusal === PUBLIC_LINKS_OFF ? '' : refusal].map(
+          (why, index) =>
+            why && (
+              <p key={index} className="share-error" role="alert">
+                {why}
+              </p>
+            ),
+        )}
     </div>,
     portalTarget,
   );
@@ -1323,6 +1454,7 @@ function HostSharesBody({
           const revoking = share.state === 'pending_revoke';
           const publishing = share.state === 'pending_publish';
           const busy = revoking || publishing;
+          const checking = share.state === 'submitted_pending';
           const isLive = share.state === 'active' && share.liveSync;
           return (
             <li
@@ -1351,9 +1483,14 @@ function HostSharesBody({
                     {PENDING_PUBLISH_NOTE}
                   </p>
                 )}
+                {checking && (
+                  <p className="share-status-note" role="status">
+                    {publicCheckLabel(share)}
+                  </p>
+                )}
                 {revoking && (
                   <p className="share-pending-revoke-note" role="status">
-                    {PENDING_REVOKE_NOTE}
+                    {revokeStall(share, remoteComputerName) || PENDING_REVOKE_NOTE}
                   </p>
                 )}
                 {share.state === 'active' && share.liveSync && share.liveSyncError && (
@@ -1382,24 +1519,26 @@ function HostSharesBody({
                 )}
               </div>
               <div className="active-share-actions">
-                <button
-                  type="button"
-                  disabled={busy || !share.url || actions.copyingId === share.id}
-                  onClick={() => actions.onCopy(share)}
-                >
-                  {actions.copyingId === share.id
-                    ? 'Copying…'
-                    : actions.copiedId === share.id
-                      ? 'Copied'
-                      : 'Copy link'}
-                </button>
+                {!checking && (
+                  <button
+                    type="button"
+                    disabled={busy || !share.url || actions.copyingId === share.id}
+                    onClick={() => actions.onCopy(share)}
+                  >
+                    {actions.copyingId === share.id
+                      ? 'Copying…'
+                      : actions.copiedId === share.id
+                        ? 'Copied'
+                        : 'Copy link'}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="share-revoke-button"
                   disabled={busy}
                   onClick={() => actions.onRevoke(share)}
                 >
-                  {revoking ? 'Revoking…' : 'Revoke'}
+                  {!revoking ? 'Revoke' : share.revokeError ? 'Not revoked yet' : 'Revoking…'}
                 </button>
               </div>
             </li>
@@ -1592,7 +1731,7 @@ export function ActiveSharesSettings({
   };
 
   const handleRevoke = (share: ArtifactShare) => {
-    if (share.state !== 'active') return;
+    if (share.state !== 'active' && share.state !== 'submitted_pending') return;
     setError('');
     void revokeArtifactShare(share).catch((err: unknown) => {
       if (mountedRef.current) setError(errorText(err));

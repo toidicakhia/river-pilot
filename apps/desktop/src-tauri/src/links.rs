@@ -6,23 +6,29 @@
 //! window loads, or launch River Pilot. The window parses it and goes where it
 //! points; a link only ever navigates.
 
+use std::collections::BTreeMap;
+
 use parking_lot::Mutex;
-use tauri::Emitter;
-use tracing::{error, info};
+use tracing::info;
 
 /// The link the system opened last, until the window takes it. A later
 /// link replaces one not taken yet: the window would go to it last anyway.
 static OPENED: Mutex<Option<String>> = Mutex::new(None);
 
-/// Keeps `link` for the window, brings the window forward, and tells it the
+/// The links that are each for one window, by its label, until it takes its
+/// own: no other that loads meanwhile does.
+static FOR_WINDOW: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Keeps `link` for the window used last, brings that window forward, and tells it the
 /// link came. A window still loading shows itself, focused, once it is
 /// ready, and takes the link then.
 pub fn open(app: &tauri::AppHandle, link: &str) {
-    remember(link);
-    crate::app::focus(app);
-    if let Err(error) = app.emit("river-pilot-open-link", ()) {
-        error!(%error, "announcing an opened link");
+    match crate::windows::active(app) {
+        Some(window) => remember_for(window.label().to_owned(), link.to_owned()),
+        None => remember(link),
     }
+    crate::app::focus(app);
+    crate::windows::tell_active(app, "river-pilot-open-link", ());
 }
 
 /// Keeps `link` for the window to take, as one that arrives before the
@@ -32,9 +38,20 @@ pub fn remember(link: &str) {
     *OPENED.lock() = Some(link.to_owned());
 }
 
+/// Keeps `link` for the window labelled `label`.
+pub fn remember_for(label: String, link: String) {
+    info!(link, label, "a river-pilot link was opened");
+    FOR_WINDOW.lock().insert(label, link);
+}
+
 #[tauri::command]
-pub fn take_link() -> Option<String> {
-    OPENED.lock().take()
+pub fn take_link(window: tauri::WebviewWindow) -> Option<String> {
+    take(window.label())
+}
+
+fn take(label: &str) -> Option<String> {
+    let own = FOR_WINDOW.lock().remove(label);
+    own.or_else(|| OPENED.lock().take())
 }
 
 /// The `river-pilot:` links among the URLs macOS opened the app with.
@@ -141,7 +158,10 @@ mod tests {
     fn the_window_takes_the_last_link_once() {
         remember("river-pilot://thread/a");
         remember("river-pilot://thread/b");
-        assert_eq!(take_link().as_deref(), Some("river-pilot://thread/b"));
-        assert_eq!(take_link(), None);
+        remember_for("window-a".into(), "river-pilot://thread/c".into());
+        assert_eq!(take("main").as_deref(), Some("river-pilot://thread/b"));
+        assert_eq!(take("main"), None);
+        assert_eq!(take("window-a").as_deref(), Some("river-pilot://thread/c"));
+        assert_eq!(take("window-a"), None);
     }
 }

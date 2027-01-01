@@ -65,6 +65,8 @@ struct MockPublicProvider {
     policy: Mutex<DynamicPublishPolicy>,
     account_binding: Mutex<Option<String>>,
     switch_account_on_status: Mutex<Option<String>>,
+    /// A thread to make private once this step is reached.
+    make_private: Mutex<Option<(&'static str, String)>>,
     publish_mode: Mutex<MockPublishMode>,
     statuses: Mutex<BTreeMap<String, ShareRemoteStatus>>,
     publish_hits: AtomicUsize,
@@ -85,15 +87,24 @@ impl MockPublicProvider {
                     max_active_shares: 50,
                     max_publishes_per_day: 20,
                 }),
+                public_view_origin: Some("https://view.acmeusercontent.example".to_owned()),
             }),
             account_binding: Mutex::new(Some("acme:1".to_owned())),
             switch_account_on_status: Mutex::new(None),
+            make_private: Mutex::new(None),
             publish_mode: Mutex::new(MockPublishMode::Published),
             statuses: Mutex::new(BTreeMap::new()),
             publish_hits: AtomicUsize::new(0),
             revoke_hits: AtomicUsize::new(0),
             record_remote_before_publish: Mutex::new(true),
         })
+    }
+
+    fn reach(&self, core: &Core, step: &str) {
+        if let Some((_, thread)) = self.make_private.lock().take_if(|(at, _)| *at == step) {
+            let mut store = core.state.store.lock();
+            store.set_flag(&thread, "private", true).unwrap();
+        }
     }
 }
 
@@ -102,7 +113,7 @@ impl ShareProvider for MockPublicProvider {
         &self.id
     }
     fn label(&self) -> &str {
-        "Acme · Public Link"
+        "Acme · Public link"
     }
     fn default_audience_kind(&self) -> ShareAudienceKind {
         ShareAudienceKind::AnyoneWithLink
@@ -122,11 +133,15 @@ impl ShareProvider for MockPublicProvider {
             supports_email_acl: false,
         }
     }
-    fn status<'a>(&'a self, _: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+    fn status<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
         if let Some(next) = self.switch_account_on_status.lock().take() {
             *self.account_binding.lock() = Some(next);
         }
+        self.reach(core, "status");
         Box::pin(async { ShareProviderStatus::Ready })
+    }
+    fn is_public_snapshot_provider(&self) -> bool {
+        true
     }
     fn dynamic_publish_policy<'a>(
         &'a self,
@@ -168,6 +183,7 @@ impl ShareProvider for MockPublicProvider {
                     "revoked before upload"
                 );
             }
+            self.reach(core, "publish");
             match self.publish_mode.lock().clone() {
                 MockPublishMode::Published => {
                     let url = format!("https://view.acme.example/s/{remote_id}");
@@ -713,9 +729,24 @@ async fn dynamic_policy_gate_day1_media_preflight_and_30936_binary_withheld_scan
         .is_some()
     );
 
-    // Enable policy -> `publicPolicy` advertised, day-1 media allowed strictly within `allowedMimeTypes`.
+    // Enable policy -> older windows omitting `publicSnapshots: true` still hide it;
+    // clients declaring `publicSnapshots: true` receive `publicPolicy`.
     prov.policy.lock().publish_enabled = true;
-    let listed = wf(&core, "", "share_providers", json!({})).await?;
+    let legacy = wf(&core, "", "share_providers", json!({})).await?;
+    assert!(
+        !legacy["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "acme-public")
+    );
+    let listed = wf(
+        &core,
+        "",
+        "share_providers",
+        json!({ "publicSnapshots": true }),
+    )
+    .await?;
     let pub_item = listed["providers"]
         .as_array()
         .unwrap()
@@ -882,6 +913,7 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await?;
     let digest = preview["confirmationDigest"].as_str().unwrap().to_owned();
+    assert_eq!(preview["filename"], "report.md");
 
     // Missing digest refused.
     assert!(
@@ -921,7 +953,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await
     .unwrap_err();
-    assert!(err.to_string().contains("changed. Review again."));
+    assert!(
+        err.to_string()
+            .contains("Check it again before creating the link.")
+    );
 
     // File edit invalidates digest!
     let preview2 = wf(
@@ -943,7 +978,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await
     .unwrap_err();
-    assert!(err2.to_string().contains("changed. Review again."));
+    assert!(
+        err2.to_string()
+            .contains("Check it again before creating the link.")
+    );
     assert_eq!(prov.publish_hits.load(Ordering::SeqCst), 0);
 
     // Account switch occurring DURING `provider.status()` (after digest check, before upload)
@@ -967,9 +1005,48 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await
     .unwrap_err();
-    assert!(mid_err.to_string().contains("changed. Review again."));
+    assert!(
+        mid_err
+            .to_string()
+            .contains("Check it again before creating the link.")
+    );
     assert_eq!(prov.publish_hits.load(Ordering::SeqCst), 0);
     assert_eq!(user_version(&core)?, 2);
+
+    // A thread made private meanwhile, even another one, stops it too. Before the upload the user
+    // can try again. After it, the link is taken back.
+    let other = create_thread(&core, "Elsewhere", ws.path())?;
+    let mut input =
+        json!({ "provider": "acme-public", "targetKind": "file", "targetRef": "report.md" });
+    input["confirmationDigest"] =
+        wf(&core, &tid, "share_preview", input.clone()).await?["confirmationDigest"].clone();
+    for (step, says, uploads) in [
+        (
+            "status",
+            "Something changed while this was being prepared. Try again.",
+            0,
+        ),
+        (
+            "publish",
+            "Something changed while the link was being created, so it won’t be kept.",
+            1,
+        ),
+    ] {
+        *prov.make_private.lock() = Some((step, other.clone()));
+        let error = wf(&core, &tid, "share_create", input.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), says);
+        assert_eq!(prov.publish_hits.swap(0, Ordering::SeqCst), uploads);
+        core.state.store.lock().set_flag(&other, "private", false)?;
+        for _ in 0..200 {
+            if user_version(&core)? == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(user_version(&core)?, 2);
+    }
 
     // Agent `share_artifact` approval card: human-only and byte-bound!
     assert!(
@@ -994,6 +1071,14 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     let enriched = enrich_approval_arguments(&core, &tid, args.clone()).await;
     assert_eq!(enriched["audienceKind"], "anyone_with_link");
     assert_eq!(enriched["confirmationDigest"].as_str().unwrap().len(), 64);
+    // What the window needs to start on Decline and to say what is published, and where.
+    assert_eq!(enriched["defaultDecline"], true);
+    assert_eq!(enriched["confirmActionLabel"], "Create public link");
+    assert_eq!(enriched["filename"], "report.md");
+    assert_eq!(
+        enriched["publicViewOrigin"],
+        "https://view.acmeusercontent.example"
+    );
 
     let req_id = "pub-req-1";
     let item_id = format!("{tid}:{req_id}");
@@ -1068,7 +1153,43 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
         "shared_client session must not approve human-only public-link prompts"
     );
 
-    // Human `Actor::User` approves -> tamper before execute fails closed with 0 uploads!
+    // Needs you names the request instead of showing its arguments.
+    let needs = core.state.store.lock().needs_human(None)?;
+    let row = needs
+        .iter()
+        .find(|need| need.item_id.as_deref() == Some(item_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        row.title,
+        format!(
+            "Create a public link: {}",
+            enriched["title"].as_str().unwrap()
+        )
+    );
+
+    // Older desktop window (empty `answers`, no `confirmationDigest`) MUST be refused!
+    assert!(
+        dispatch(
+            &core,
+            Actor::User,
+            Action::Approve {
+                id: tid.clone(),
+                request: item_id.clone(),
+                allow: true,
+                answers: Default::default(),
+                for_thread: false,
+            },
+        )
+        .await
+        .is_err(),
+        "older client omitting confirmationDigest must not approve public snapshots"
+    );
+    // Human `Actor::User` approves with matching `confirmationDigest` -> tamper before execute fails closed!
+    let req_digest = core
+        .state
+        .agent
+        .required_share_digest(&item_id)
+        .expect("public share approval requires confirmationDigest");
     dispatch(
         &core,
         Actor::User,
@@ -1076,7 +1197,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
             id: tid.clone(),
             request: item_id,
             allow: true,
-            answers: Default::default(),
+            answers: std::collections::HashMap::from([(
+                "confirmationDigest".to_owned(),
+                req_digest,
+            )]),
             for_thread: false,
         },
     )
@@ -1095,7 +1219,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await
     .unwrap_err();
-    assert!(err.to_string().contains("changed. Review again."));
+    assert!(
+        err.to_string()
+            .contains("Check it again before creating the link.")
+    );
     assert_eq!(prov.publish_hits.load(Ordering::SeqCst), 0);
 
     // Fresh approval with untouched file publishes cleanly, and second publish/update is refused!
@@ -1128,6 +1255,11 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    let req_digest2 = core
+        .state
+        .agent
+        .required_share_digest(&item_id2)
+        .expect("public share approval requires confirmationDigest");
     dispatch(
         &core,
         Actor::User,
@@ -1135,7 +1267,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
             id: tid.clone(),
             request: item_id2,
             allow: true,
-            answers: Default::default(),
+            answers: std::collections::HashMap::from([(
+                "confirmationDigest".to_owned(),
+                req_digest2,
+            )]),
             for_thread: false,
         },
     )
@@ -1672,6 +1807,16 @@ async fn approval_bindings_are_args_scoped_and_cleared_on_decline_or_stop() -> R
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            let answers = if allow {
+                let d = core
+                    .state
+                    .agent
+                    .required_share_digest(&item_id)
+                    .expect("public share approval requires confirmationDigest");
+                std::collections::HashMap::from([("confirmationDigest".to_owned(), d)])
+            } else {
+                Default::default()
+            };
             dispatch(
                 &core,
                 Actor::User,
@@ -1679,7 +1824,7 @@ async fn approval_bindings_are_args_scoped_and_cleared_on_decline_or_stop() -> R
                     id: tid,
                     request: item_id,
                     allow,
-                    answers: Default::default(),
+                    answers,
                     for_thread: false,
                 },
             )

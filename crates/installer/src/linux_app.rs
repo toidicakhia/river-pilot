@@ -275,14 +275,19 @@ exec {executable} \"$@\"
 Type=Application
 Name={product}
 Comment=Run coding agents on your projects
-Exec={} %U
+Exec={starter} %U
 Icon={bundle_id}
 Terminal=false
 Categories=Development;
 MimeType=x-scheme-handler/{url_scheme};
 StartupWMClass={wm_class}
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec={starter} --new-window
 ",
-                desktop_quote(&starter.to_string_lossy())
+                starter = desktop_quote(&starter.to_string_lossy())
             ),
             0o644,
         ),
@@ -300,12 +305,24 @@ if [ \"${{1:-}}\" = daemon ] && [ -x \"$daemon\" ]; then
   esac
 fi
 case \"${{1:-}}\" in daemon|move) exec {executable} \"$@\";; esac
-project=$(cd \"${{1:-.}}\" && pwd)
+if [ \"${{1:-}}\" = --new-window ]; then
+  shift
+  if [ -d \"${{1:-}}\" ]; then
+    project=$(cd \"$1\" && pwd)
+    shift
+    set -- --new-window \"$project\" \"$@\"
+  else
+    set -- --new-window \"$@\"
+  fi
+else
+  project=$(cd \"${{1:-.}}\" && pwd)
+  set -- \"$project\"
+fi
 umask 077
 log_dir=\"${{XDG_STATE_HOME:-$HOME/.local/state}}/{slug}\"
 mkdir -p \"$log_dir\"
 date -u >> \"$log_dir/launch.log\"
-(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 setsid {quoted} \"$project\" >> \"$log_dir/launch.log\" 2>&1 &)
+(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 setsid {quoted} \"$@\" >> \"$log_dir/launch.log\" 2>&1 &)
 echo \"{product} startup log: $log_dir/launch.log\"
 "
             ),
@@ -438,6 +455,24 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         };
         assert_eq!(run(&starter, &["/work"]), "window /work|");
+        // The launcher starts the window in the background and names its log.
+        let log = home.path().join(".local/state/river-pilot/launch.log");
+        for (args, handed) in [
+            (&["--new-window"][..], "window --new-window|"),
+            (&["--new-window", "/usr"], "window --new-window /usr|"),
+            (
+                &["--new-window", "river-pilot://thread/a"],
+                "window --new-window river-pilot://thread/a|",
+            ),
+            (&["/usr"], "window /usr|"),
+        ] {
+            run(&launcher, args);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !fs_err::read_to_string(&log).unwrap().contains(handed) {
+                assert!(std::time::Instant::now() < until, "{args:?}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         let entry = home
             .path()
             .join(".local/share/applications/ai.river.pilot.desktop");

@@ -73,6 +73,7 @@ block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
+    "block2",
     "NSApplication",
     "NSEvent",
     "NSPrintInfo",
@@ -136,7 +137,7 @@ tauri = { version = "~2.12", features = ["test"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-# The key hook and Edit menu tests make AppKit events.
+# The key hook, swipe and Edit menu tests make AppKit events.
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSEvent",
@@ -144,6 +145,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSGraphicsContext",
     "NSMenu",
     "NSRunningApplication",
+    "objc2-core-graphics",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventTypes",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -178,6 +185,10 @@ harness = false
 
 [[test]]
 name = "page_storage_macos"
+harness = false
+
+[[test]]
+name = "swipe_macos"
 harness = false
 
 [[test]]

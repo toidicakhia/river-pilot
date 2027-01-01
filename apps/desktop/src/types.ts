@@ -2621,6 +2621,8 @@ export interface ShareProviderInfo {
   historyNote?: string;
   /** What revoking does, where it differs from ending access at once. */
   revokeNote?: string;
+  /** Only on a provider of public snapshots, which are confirmed and checked one by one. */
+  publicPolicy?: { publishEnabled: boolean; publicViewOrigin?: string };
 }
 
 /** An image a link describes instead of showing (`share_preview`). */
@@ -2662,6 +2664,12 @@ export interface SharePreview {
   leftOut: ShareImageLeftOut[];
   /** What the text says about the user's computers and they have not confirmed. */
   paths: string[];
+  title?: string;
+  filename?: string;
+  contentType?: string;
+  sizeBytes?: number;
+  /** Names exactly this content, title, account and choice of images, to publish no other. */
+  confirmationDigest?: string;
 }
 
 /** One shared artifact link tracked by a daemon (`share_list`, `share_create`, etc.). */
@@ -2683,7 +2691,14 @@ export interface ArtifactShare {
   revision: number;
   sha256: string;
   localChanged: boolean;
-  state: 'active' | 'pending_publish' | 'pending_revoke' | 'revoked' | 'abandoned';
+  state:
+    'active' | 'submitted_pending' | 'pending_publish' | 'pending_revoke' | 'revoked' | 'abandoned';
+  /** Only on a public snapshot: how far the service's checks are. */
+  moderationState?: 'scanning' | 'under_review' | 'published' | 'unavailable';
+  /** What to say about a public snapshot that is not available. */
+  statusMessage?: string;
+  /** Why a link is not revoked yet, if trying again does not help by itself. */
+  revokeError?: string;
   providerMissing?: boolean;
   /** What revoking does at its provider, if that differs from most. */
   revokeNote?: string;

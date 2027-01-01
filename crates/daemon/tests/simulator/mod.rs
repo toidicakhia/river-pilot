@@ -9,9 +9,14 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use parking_lot::Mutex;
 use river_pilot_core::link::{
     Role,
     wire::{ClientId, ControlMsg, Hello, Line, Outcome, PROTOCOL},
@@ -120,7 +125,9 @@ impl Window {
             iroh: None,
         };
         let line = serde_json::to_string(&Line::<ControlMsg>::Hello(hello))?;
-        writer.write_all(format!("{line}\n").as_bytes()).await?;
+        tokio::time::timeout(WAIT, writer.write_all(format!("{line}\n").as_bytes()))
+            .await
+            .context("writing hello")??;
         let mut window = Self {
             lines: BufReader::new(reader).lines(),
             writer,
@@ -133,7 +140,13 @@ impl Window {
     }
 
     async fn next(&mut self) -> Result<Value> {
-        let line = tokio::time::timeout(WAIT, self.lines.next_line())
+        self.next_until(Instant::now() + WAIT).await
+    }
+
+    async fn next_until(&mut self, deadline: Instant) -> Result<Value> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "waiting for a line timed out");
+        let line = tokio::time::timeout(remaining, self.lines.next_line())
             .await
             .context("waiting for a line")??
             .context("the daemon closed the connection")?;
@@ -141,12 +154,13 @@ impl Window {
     }
 
     pub async fn call(&mut self, id: u64, request: Value) -> Result<Value> {
+        let deadline = Instant::now() + WAIT;
         let call = json!({"msg": {"call": {"id": id, "request": request}}});
-        self.writer
-            .write_all(format!("{call}\n").as_bytes())
-            .await?;
+        tokio::time::timeout(WAIT, self.writer.write_all(format!("{call}\n").as_bytes()))
+            .await
+            .context("writing a call")??;
         loop {
-            let line = self.next().await?;
+            let line = self.next_until(deadline).await?;
             if line["msg"]["reply"]["id"] == id {
                 let outcome: Outcome =
                     serde_json::from_value(line["msg"]["reply"]["outcome"].clone())?;
@@ -325,6 +339,152 @@ impl Machine {
             ],
         )
         .await
+    }
+}
+
+/// A fake Android emulator process whose lifetime is bound to a piped `stdin`
+/// rather than to `Machine::home` being removed on drop.
+///
+/// Closing `stdin` (via [`Self::stop`] or [`Drop`], or if the test process dies)
+/// terminates `/bin/cat` immediately on EOF without depending on `TempDir::drop`
+/// succeeding, while `adb emu kill` (`SIGTERM`) still terminates it immediately
+/// so unintended shutdowns are detected. Teardown is bounded at `WAIT`: a
+/// process that ignores EOF is killed with `SIGKILL` and reported as an error
+/// instead of hanging forever.
+pub struct FakeEmulator {
+    pid: u32,
+    child: Arc<Mutex<Child>>,
+    stdin: Option<ChildStdin>,
+    ended: Arc<AtomicBool>,
+    done: Option<Receiver<()>>,
+    reaper: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeEmulator {
+    /// Starts `/bin/cat` with a piped `stdin` and announces its PID on `machine`.
+    pub fn start(machine: &mut Machine) -> Result<Self> {
+        let emulator = Self::spawn_command(Command::new("/bin/cat"))?;
+        machine.emulator_is(emulator.pid)?;
+        Ok(emulator)
+    }
+
+    /// Starts an arbitrary command under the same piped-`stdin`, reaped,
+    /// bounded-teardown guard.
+    pub fn spawn_command(mut command: Command) -> Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().context("spawning fake emulator")?;
+        let pid = child.id();
+        let stdin = child.stdin.take().context("fake emulator stdin pipe")?;
+        let child = Arc::new(Mutex::new(child));
+        let ended = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+        let reaper = std::thread::Builder::new()
+            .name("fake-emulator-reaper".into())
+            .spawn({
+                let child = Arc::clone(&child);
+                let ended = Arc::clone(&ended);
+                move || {
+                    loop {
+                        let exited = {
+                            let mut guard = child.lock();
+                            !matches!(guard.try_wait(), Ok(None))
+                        };
+                        if exited {
+                            ended.store(true, Ordering::SeqCst);
+                            let _ = done_tx.send(());
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+        let reaper = match reaper {
+            Ok(reaper) => reaper,
+            Err(error) => {
+                drop(stdin);
+                let mut guard = child.lock();
+                if matches!(guard.try_wait(), Ok(None)) {
+                    let _ = guard.kill();
+                }
+                let _ = guard.wait();
+                return Err(error).context("spawning fake emulator reaper thread");
+            }
+        };
+        Ok(Self {
+            pid,
+            child,
+            stdin: Some(stdin),
+            ended,
+            done: Some(done_rx),
+            reaper: Some(reaper),
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Closes `stdin` and waits up to [`WAIT`] for the process to exit and be
+    /// reaped. If it does not exit in time, sends `SIGKILL`, reaps it, and
+    /// returns an error.
+    pub fn stop(mut self) -> Result<()> {
+        self.stop_within(WAIT)
+    }
+
+    pub fn stop_within(&mut self, timeout: Duration) -> Result<()> {
+        let Some(done) = self.done.take() else {
+            return Ok(());
+        };
+        let reaper = self.reaper.take();
+        drop(self.stdin.take());
+        match done.recv_timeout(timeout) {
+            Ok(()) => {
+                if let Some(reaper) = reaper {
+                    let _ = reaper.join();
+                }
+                Ok(())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(reaper) = reaper {
+                    let _ = reaper.join();
+                }
+                ensure!(
+                    self.ended(),
+                    "fake emulator (pid {}) reaper stopped before the process exited",
+                    self.pid
+                );
+                Ok(())
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                {
+                    let mut guard = self.child.lock();
+                    if matches!(guard.try_wait(), Ok(None)) {
+                        let _ = guard.kill();
+                    }
+                }
+                let reaped = done.recv_timeout(WAIT).is_ok() || self.ended();
+                if reaped && let Some(reaper) = reaper {
+                    let _ = reaper.join();
+                }
+                bail!(
+                    "fake emulator (pid {}) did not exit within {timeout:?} after closing stdin; sent SIGKILL (reaped: {reaped})",
+                    self.pid
+                );
+            }
+        }
+    }
+}
+
+impl Drop for FakeEmulator {
+    fn drop(&mut self) {
+        let _ = self.stop_within(WAIT);
     }
 }
 

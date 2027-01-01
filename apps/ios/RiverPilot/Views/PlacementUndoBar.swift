@@ -72,11 +72,7 @@ struct PlacementUndoBar: View {
         if moves.contains(where: { $0.state == .undoFailed }) { return "Undo incomplete" }
         if moves.contains(where: { $0.state == .unconfirmed }) { return "Move unconfirmed" }
         if moves.contains(where: { $0.state == .moving || history.queued($0) }) { return "\(moves.count) thread moves" }
-        let retired = moves.filter { $0.to == .retired }.count
-        let backlog = moves.count - retired
-        if retired == 0 { return "\(backlog) moved to Backlog" }
-        if backlog == 0 { return "\(retired) retired" }
-        return "\(retired) retired · \(backlog) to Backlog"
+        return "\(moves.count) moved to Backlog"
     }
 
     @ViewBuilder
@@ -96,7 +92,7 @@ struct PlacementUndoBar: View {
             .accessibilityHint(expanded ? "Collapse moves" : "Review each move")
         } else {
             HStack(spacing: 8) {
-                Image(systemName: latest.to == .retired ? "archivebox" : "pause.fill")
+                Image(systemName: "pause.fill")
                     .foregroundStyle(Theme.Palette.muted)
                 description(latest.title, status(latest))
             }
@@ -115,8 +111,8 @@ struct PlacementUndoBar: View {
     private func status(_ move: PlacementMove) -> String {
         if history.queued(move) { return "Undoing…" }
         switch move.state {
-        case .moving: return move.to == .retired ? "Retiring…" : "Moving to Backlog…"
-        case .moved: return move.to == .retired ? "Retired" : "Moved to Backlog"
+        case .moving: return "Moving to Backlog…"
+        case .moved: return "Moved to Backlog"
         case .unconfirmed: return "Move unconfirmed"
         case .undoFailed: return "Couldn’t confirm Undo"
         }

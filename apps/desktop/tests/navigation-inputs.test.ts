@@ -178,10 +178,27 @@ describe('navigation input mapping', () => {
     expect(go).toHaveBeenCalledOnce();
   });
 
+  it('takes a side button’s release for a click only after its press', () => {
+    const send = (type: string, button: number) => {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, button });
+      document.body.dispatchEvent(event);
+      // The web view would step its own history by one it is left.
+      expect(event.defaultPrevented).toBe(true);
+    };
+    send('mouseup', 3);
+    send('mousedown', 4);
+    send('mouseup', 3);
+    expect(go).not.toHaveBeenCalled();
+    send('mouseup', 4);
+    send('mouseup', 4);
+    expect(go).toHaveBeenCalledExactlyOnceWith('forward');
+  });
+
   it('removes its listener on cleanup', () => {
     detach();
     expect(key({ key: '[', metaKey: true }).defaultPrevented).toBe(false);
-    document.body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 3 }));
+    for (const type of ['mousedown', 'mouseup'])
+      document.body.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 3 }));
     expect(go).not.toHaveBeenCalled();
   });
 });

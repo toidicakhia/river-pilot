@@ -2316,6 +2316,7 @@ fn a_launch_takes_subcommands_folders_files_and_links_and_refuses_the_rest() {
     let window = |project: Option<std::path::PathBuf>, link: Option<&str>| Launch::Window {
         project,
         link: link.map(str::to_owned),
+        new_window: false,
     };
     // No arguments, a folder, a file, or a link: the window.
     assert_eq!(launch(&[], Some(cwd)), window(None, None));
@@ -2333,6 +2334,23 @@ fn a_launch_takes_subcommands_folders_files_and_links_and_refuses_the_rest() {
     assert_eq!(
         launch(&args(&[&url, "-psn_0_12345"]), Some(cwd)),
         window(Some(cwd.join("project")), None)
+    );
+    // Another window, alone or with what it opens.
+    assert_eq!(
+        launch(&args(&["--new-window"]), Some(cwd)),
+        Launch::Window {
+            project: None,
+            link: None,
+            new_window: true,
+        }
+    );
+    assert_eq!(
+        launch(&args(&["--new-window", link]), Some(cwd)),
+        Launch::Window {
+            project: None,
+            link: Some(link.to_owned()),
+            new_window: true,
+        }
     );
     // Help, in each spelling, before anything else is looked at.
     for help in [&["--help"][..], &["-h"], &["help"], &["project", "--help"]] {

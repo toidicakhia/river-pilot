@@ -434,6 +434,39 @@ fn the_command_palette_default_gives_way_to_a_chord_already_bound() {
     assert_eq!(keybindings.bindings["command_palette"], ["cmd+shift+p"]);
 }
 
+/// "New thread with options" moved to ⌘⌥N, which someone may already use. A
+/// client from before does not know it gives way, so off a Mac, where Command
+/// is Control, the table such a client reads leaves the default out.
+#[test]
+fn the_moved_new_thread_dialog_takes_no_older_clients_override() {
+    let (_dir, _path, keybindings) = with_file("open_search = \"ctrl+alt+n\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["new_thread_dialog"], ["cmd+alt+n"]);
+    let wire = serde_json::to_value(&keybindings).unwrap();
+    assert!(wire["chords"].get("new_thread_dialog").is_none(), "{wire}");
+    assert_eq!(
+        wire["chords"]["open_search"],
+        serde_json::json!(["ctrl+alt+n"])
+    );
+    let legacy = keybindings.legacy_bindings();
+    assert!(legacy["new_thread_dialog"].is_empty());
+    assert_eq!(legacy["open_search"], ["mod+alt+n"]);
+
+    // Untouched, or chosen, it is in both.
+    for text in ["", "new_thread_dialog = \"cmd+alt+n\"\n"] {
+        let (_dir, _path, keybindings) = with_file(text);
+        let wire = serde_json::to_value(&keybindings).unwrap();
+        assert_eq!(
+            wire["chords"]["new_thread_dialog"],
+            serde_json::json!(["cmd+alt+n"])
+        );
+        assert_eq!(
+            keybindings.legacy_bindings()["new_thread_dialog"],
+            ["mod+alt+n"]
+        );
+    }
+}
+
 /// ⌘1–9 moved from `select_thread` to `go_to_tab` with `yields: true`, so existing
 /// user overrides on `select_thread` or individual digits keep working without errors.
 #[test]

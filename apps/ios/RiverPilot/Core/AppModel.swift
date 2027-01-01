@@ -1349,6 +1349,18 @@ final class AppModel {
         paths[tab] ?? []
     }
 
+    /// Removes `key` from every tab's navigation stack — covering both single-pane stacks and
+    /// two-pane detail roots — while preserving any newer unrelated routes pushed on top of it.
+    func closeThread(_ key: ThreadKey) {
+        for tab in Array(paths.keys) {
+            guard let stack = paths[tab], stack.contains(.thread(key)) else { continue }
+            paths[tab] = stack.filter { $0 != .thread(key) }
+        }
+        if defaults.string(forKey: SplitLogic.lastThreadKey) == SplitLogic.encode(key) {
+            defaults.removeObject(forKey: SplitLogic.lastThreadKey)
+        }
+    }
+
     /// The thread the user is looking at, if any: the page on top of the current tab.
     var threadOnScreen: ThreadKey? {
         if case .thread(let key)? = path(selectedTab).last { return key }

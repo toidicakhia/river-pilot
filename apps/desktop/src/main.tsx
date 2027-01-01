@@ -22,10 +22,12 @@ if (import.meta.env.VITE_DESKTOP_TEST === '1') {
 // of local history, if one is under way, failed or not yet cleared for, is
 // followed by its record, as long as it takes.
 const follow = async (holding: (on: boolean) => void) => {
-  const [{ followHistory, renderOnStartup }, { invoke }] = await Promise.all([
+  const [{ followHistory, forgetWindow, renderOnStartup }, { invoke }] = await Promise.all([
     import('./localHistory'),
     import('@tauri-apps/api/core'),
   ]);
+  // Another window deleted local history, and this one's part of it is left.
+  if (await invoke<boolean>('window_forgets')) forgetWindow();
   try {
     return await followHistory({
       state: () => invoke('history_state'),

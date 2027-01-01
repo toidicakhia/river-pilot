@@ -18,12 +18,12 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Emitter, Manager,
+    AppHandle, Manager,
     image::Image,
     menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, TrayIconId},
 };
-use tracing::{debug, error};
+use tracing::debug;
 
 /// Monochrome black + alpha River Pilot mark (`72×72`), rendered as white
 /// with a subtle dark hairline outline on a transparent background
@@ -764,18 +764,16 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             crate::app::request_quit(app);
         }
         TrayMenuAction::OpenThread(thread_id) => {
+            crate::windows::prefer(app, &thread_id);
             crate::app::focus(app);
             let payload = TrayOpenPayload {
                 thread_id,
                 item_id: None,
                 need_id: None,
             };
-            if let Err(error) = app.emit(TRAY_OPEN_EVENT, payload) {
-                error!(%error, "emitting tray open-thread action");
-            }
+            crate::windows::tell_active(app, TRAY_OPEN_EVENT, payload);
         }
         TrayMenuAction::OpenNeed(menu_id) => {
-            crate::app::focus(app);
             let payload = app.try_state::<TrayState>().and_then(|state| {
                 state
                     .need_targets
@@ -783,10 +781,12 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                     .unwrap_or_else(|e| e.into_inner())
                     .resolve(&menu_id)
             });
-            if let Some(payload) = payload
-                && let Err(error) = app.emit(TRAY_OPEN_EVENT, payload)
-            {
-                error!(%error, "emitting tray open-need action");
+            if let Some(payload) = &payload {
+                crate::windows::prefer(app, &payload.thread_id);
+            }
+            crate::app::focus(app);
+            if let Some(payload) = payload {
+                crate::windows::tell_active(app, TRAY_OPEN_EVENT, payload);
             }
         }
     }

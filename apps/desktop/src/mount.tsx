@@ -1,12 +1,16 @@
+import { invoke } from '@tauri-apps/api/core';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { installContextMenuGuard } from './contextMenuGuard';
+import { sweepTakenDrafts } from './fileDrafts';
 import { keepEscapeInApp } from './hooks';
 import { trackInputModality } from './inputModality';
 import { reconcileStaleTaggedBrowserTabs } from './linkActions';
 import { startPerfProbe } from './perfProbe';
 import { listenForReload } from './reload';
+import { report } from './report';
+import { listenForClose } from './windowClose';
 import { RenderFailure, reportCarriedFailure } from './RenderFailure';
 import { trackWindowVisibility } from './threadSpinner';
 import { refreshUserThemes } from './userThemes';
@@ -48,6 +52,8 @@ export function mount() {
   installContextMenuGuard();
   reconcileStaleTaggedBrowserTabs();
   void listenForReload();
+  void listenForClose();
+  void sweepTakenDrafts(() => invoke<string[]>('window_labels')).catch(report);
   reportCarriedFailure(sessionStorage);
   createRoot(document.getElementById('root')!).render(
     <React.StrictMode>

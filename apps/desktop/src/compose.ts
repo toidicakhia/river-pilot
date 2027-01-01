@@ -1,8 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useSyncExternalStore } from 'react';
-import { loadDrafts, type StoredDraft } from './composerDrafts';
+import { adoptDraft, loadDrafts, type StoredDraft } from './composerDrafts';
 import { followOutbox, loadOutbox } from './outbox';
+import { listenHere } from './windowEvents';
 
 let committed = false;
 const committedListeners = new Set<() => void>();
@@ -39,6 +40,7 @@ export async function loadCompose() {
   await listen('river-pilot-launch-committed', commit);
   if (await invoke<boolean>('launch_committed')) commit();
   await followOutbox();
+  await listenHere<StoredDraft>('river-pilot-draft', ({ payload }) => adoptDraft(payload));
   const saved = await invoke<{
     drafts: StoredDraft[];
     pending: Parameters<typeof loadOutbox>[0];

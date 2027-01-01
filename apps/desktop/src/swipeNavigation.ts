@@ -1,4 +1,6 @@
 import type { NavigationDirection } from './navigation';
+import { report } from './report';
+import { listenHere } from './windowEvents';
 
 /** Wheel events further apart than this belong to separate gestures. */
 export const SWIPE_GAP_MS = 150;
@@ -94,4 +96,34 @@ export function attachSwipeNavigation(
   const listener = (event: WheelEvent) => wheel(event);
   window.addEventListener('wheel', listener, { passive: true });
   return () => window.removeEventListener('wheel', listener);
+}
+
+/** The host's word for the Mac's own swipe event (`swipe.rs`): whether it goes back. */
+export const SWIPE_EVENT = 'river-pilot-swipe';
+
+/**
+ * Goes Back or Forward by the Mac's own swipe event, which a mouse's software sends for its side
+ * buttons, and a trackpad for three fingers. The page never hears it, so the host tells the
+ * window. The system setting is not asked: a trackpad sends one only where it allows that.
+ */
+export function attachSwipeEvents(go: (direction: NavigationDirection) => boolean): () => void {
+  let stopped = false;
+  const stop = Promise.resolve()
+    .then(() =>
+      listenHere<boolean>(SWIPE_EVENT, ({ payload: back }) => {
+        if (!stopped) go(back ? 'back' : 'forward');
+      }),
+    )
+    .catch((error: unknown) => {
+      void report(error);
+      return undefined;
+    });
+  return () => {
+    stopped = true;
+    void stop
+      .then((unlisten) => unlisten?.())
+      .catch((error: unknown) => {
+        void report(error);
+      });
+  };
 }

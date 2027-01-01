@@ -1266,6 +1266,9 @@ public final class ThreadStore {
         var deleted = runtime.kind == "threadDeleted" && runtime.deleted == true ? [runtime.threadId] : []
         deleted += (runtime.sidebar ?? []).filter { $0.deleted == true }.map(\.id)
         if !deleted.isEmpty { deleteThreads(deleted) }
+        if runtime.kind == "threadDeleted" || runtime.thread?.placement == .retired {
+            placementUndo.remove { $0.key == ThreadKey(host: id, thread: runtime.threadId) }
+        }
         runtime.outstandingRequests = runtime.outstandingRequests?.filter {
             !deletedThreads.contains($0.callerId) && !deletedThreads.contains($0.threadId)
         }

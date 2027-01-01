@@ -461,6 +461,22 @@ it('allows an approval in place, shows it as sent before the host answers, and r
   expect(action).toHaveBeenLastCalledWith(expect.objectContaining({ allow: false }));
 });
 
+it('allows a public link only from its own card, with the digest of what it shows', async () => {
+  const share = { op: 'publish', targetKind: 'file', targetRef: 'a.md', title: 'Lunch rota' };
+  const hints = { defaultDecline: true, confirmActionLabel: 'Create public link' };
+  const text = `share_artifact\n${JSON.stringify({ ...share, ...hints, confirmationDigest: 'd1' })}`;
+  await render([wanted], [{ ...approval, text }]);
+  const buttons = [...detail()!.querySelectorAll('.approval-actions button')];
+  expect(buttons.map((each) => each.textContent)).toEqual(['Decline', 'Create public link']);
+  // The list keeps the keyboard, where Return opens the thread.
+  expect(detail()!.contains(document.activeElement)).toBe(false);
+  await click(buttons[1]);
+  expect(action).toHaveBeenCalledWith({
+    ...{ action: 'approve', id: 'owner', request: 'a-request', allow: true },
+    answers: { confirmationDigest: 'd1' },
+  });
+});
+
 it('offers only the thread for a question or approval whose item this window does not hold', async () => {
   await render([asked, wanted], []);
   expect(detail()!.querySelector('.question-card, .inbox-approval')).toBeNull();

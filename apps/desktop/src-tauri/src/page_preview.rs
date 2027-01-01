@@ -1706,7 +1706,9 @@ pub fn protocol<R: Runtime>(
     responder: UriSchemeResponder,
 ) {
     // A brief being printed loads its page as the reader does; its session serves nothing else.
-    if ctx.webview_label() != "main" && !crate::brief_pdf::is_page(ctx.webview_label()) {
+    if !crate::windows::is_app(ctx.webview_label())
+        && !crate::brief_pdf::is_page(ctx.webview_label())
+    {
         responder.respond(not_found());
         return;
     }
@@ -2157,12 +2159,12 @@ fn parse_bridge_message(raw: &str, previews: &PagePreviews) -> Option<PreviewBri
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn handle_bridge_message<R: Runtime>(app: &AppHandle<R>, raw: &str) {
+fn handle_bridge_message<R: Runtime>(app: &AppHandle<R>, window: &str, raw: &str) {
     let previews = app.state::<PagePreviews>();
     let Some(event) = parse_bridge_message(raw, &previews) else {
         return;
     };
-    if let Err(error) = app.emit(EVENT, event) {
+    if let Err(error) = app.emit_to(window, EVENT, event) {
         error!(%error, "emitting preview bridge event");
     }
 }
@@ -2178,6 +2180,7 @@ pub fn install_linux(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
     };
 
     let app = window.app_handle().clone();
+    let label = window.label().to_owned();
     window
         .with_webview(move |webview| {
             let Some(manager) = webview.inner().user_content_manager() else {
@@ -2192,7 +2195,7 @@ pub fn install_linux(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
             manager.connect_script_message_received(Some(HANDLER), move |_, result| {
                 if let Some(value) = result.js_value() {
                     let raw = value.to_string();
-                    handle_bridge_message(&app_for_msg, &raw);
+                    handle_bridge_message(&app_for_msg, &label, &raw);
                 }
             });
             let world_script = preview_world_script();
@@ -2248,6 +2251,7 @@ pub fn install_macos_storage_shim(
 pub fn install_macos(
     config: &objc2_web_kit::WKWebViewConfiguration,
     app: AppHandle,
+    window: String,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use objc2::{
@@ -2262,6 +2266,7 @@ pub fn install_macos(
 
     struct HandlerIvars {
         app: AppHandle,
+        window: String,
     }
 
     define_class!(
@@ -2286,7 +2291,8 @@ pub fn install_macos(
                 // `postMessage`; we downcast to `NSString`.
                 let body = unsafe { message.body() };
                 if let Ok(text) = body.downcast::<NSString>() {
-                    handle_bridge_message(&self.ivars().app, &text.to_string());
+                    let HandlerIvars { app, window } = self.ivars();
+                    handle_bridge_message(app, window, &text.to_string());
                 }
             }
         }
@@ -2295,7 +2301,7 @@ pub fn install_macos(
     let mtm = MainThreadMarker::new()
         .context("Installing isolated preview bridge off the main thread")?;
     let handler: Retained<PreviewMessageHandler> = {
-        let allocated = PreviewMessageHandler::alloc(mtm).set_ivars(HandlerIvars { app });
+        let allocated = PreviewMessageHandler::alloc(mtm).set_ivars(HandlerIvars { app, window });
         // SAFETY: `init` is `NSObject`'s designated initializer.
         unsafe { objc2::msg_send![super(allocated), init] }
     };

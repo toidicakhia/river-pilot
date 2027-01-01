@@ -42,6 +42,18 @@ pub const EVENT: &str = "river-pilot-shares-changed";
 
 /// Maximum permitted byte size for any shared artifact (50 MB).
 pub const MAX_SHARE_BYTES: usize = 50_000_000;
+pub(crate) const PUBLIC_LINKS_OFF: &str = "Public links aren’t available right now.";
+pub(crate) const PUBLIC_LINK_BAD_TYPE: &str = "Public links don’t support this type of file.";
+pub(crate) const PUBLIC_LINK_EXISTS: &str =
+    "This item already has a public link. Revoke it before creating a new one.";
+pub(crate) const PUBLIC_LINK_FIXED: &str =
+    "Public links can’t be updated. Revoke this one and create a new one.";
+pub(crate) const REVIEW_AGAIN: &str =
+    "Something changed since you reviewed this. Check it again before creating the link.";
+/// A thread was deleted, or one was made private, while a document was checked against them all.
+const PREPARE_AGAIN: &str = "Something changed while this was being prepared. Try again.";
+const ITEM_GONE: &str = "This item is no longer available.";
+const LINK_GONE: &str = "This link is no longer available.";
 
 /// User-facing error returned when attempting to share binary, archive, PDF, or
 /// raster image files in v1 (text-only release).
@@ -485,6 +497,9 @@ pub struct DynamicPublishPolicy {
     pub allowed_mime_types: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quotas: Option<PublicShareQuotas>,
+    /// Where published snapshots are hosted, for the user to see before confirming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_view_origin: Option<String>,
 }
 
 impl DynamicPublishPolicy {
@@ -495,6 +510,7 @@ impl DynamicPublishPolicy {
             sync_max_bytes: 0,
             allowed_mime_types: Vec::new(),
             quotas: None,
+            public_view_origin: None,
         }
     }
 
@@ -776,6 +792,12 @@ pub trait ShareProvider: Send + Sync + 'static {
         None
     }
     fn status<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, ShareProviderStatus>;
+    /// Whether this provider implements the dynamic public-snapshot protocol
+    /// (`confirmationDigest` + `submitted_pending`), allowing legacy `share_providers`
+    /// callers without `publicSnapshots: true` to skip its network capability check.
+    fn is_public_snapshot_provider(&self) -> bool {
+        false
+    }
     /// Dynamic runtime policy fetched from a server (`None` for static providers).
     fn dynamic_publish_policy<'a>(
         &'a self,
@@ -857,6 +879,19 @@ impl std::fmt::Display for PreUploadError {
 }
 
 impl std::error::Error for PreUploadError {}
+
+/// Returned by a [`ShareProvider`] when trying again does not help by itself: why, in words
+/// for the user. A link that cannot be revoked because of it says so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Stalled(pub &'static str);
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Stalled {}
 
 /// Tool operation for the built-in `share_artifact` agent tool.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -1004,6 +1039,9 @@ pub struct ShareView {
     pub moderation_state: Option<ShareModerationState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    /// Why a link is not revoked yet, if trying again does not help by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_error: Option<String>,
     pub updated_at: String,
 }
 
@@ -1282,6 +1320,8 @@ pub struct Shares {
     /// while a worker is already running, `dirty` is set to `true` and `wake`
     /// interrupts any backoff sleep so the retry runs immediately.
     in_flight_revokes: SharesMutex<HashMap<String, RevokeWorkerState>>,
+    /// What the last try to revoke a share came to, if it [`Stalled`].
+    stalled_revokes: SharesMutex<HashMap<String, Stalled>>,
     in_flight_moderation_polls: SharesMutex<HashSet<String>>,
     parked_revokes: SharesMutex<HashSet<String>>,
     grace_monotonic_deadlines: SharesMutex<HashMap<String, (i64, tokio::time::Instant)>>,
@@ -1321,6 +1361,7 @@ impl Default for Shares {
             live_sync_paused: SharesMutex::default(),
             source_locks: SharesMutex::default(),
             in_flight_revokes: SharesMutex::default(),
+            stalled_revokes: SharesMutex::default(),
             in_flight_moderation_polls: SharesMutex::default(),
             parked_revokes: SharesMutex::default(),
             grace_monotonic_deadlines: SharesMutex::default(),
@@ -1359,6 +1400,17 @@ impl Shares {
         if let Some(entry) = self.live_sync_retries.lock().remove(share_id) {
             entry.cancel.store(true, Ordering::Release);
         }
+    }
+
+    /// Keeps why a share cannot be revoked, or that nothing is in the way. Returns whether
+    /// that is news.
+    fn note_stalled_revoke(&self, share_id: &str, stalled: Option<Stalled>) -> bool {
+        let mut all = self.stalled_revokes.lock();
+        let before = match stalled {
+            Some(stalled) => all.insert(share_id.to_owned(), stalled),
+            None => all.remove(share_id),
+        };
+        before != stalled
     }
 
     fn clear_live_sync_paused(&self, share_id: &str) -> bool {
@@ -1810,6 +1862,40 @@ fn providers_with_byo_status(core: &Core) -> crate::share_byo::ByoLoad {
     let mut byo = crate::share_byo::load_providers_status(core);
     let mut out = crate::modules::share_providers();
     out.push(Arc::new(crate::share_github::GitHubGistShareProvider::new()));
+    // Preserve any pre-existing BYO provider (or legacy unrevoked BYO rows without
+    // a public ledger) that used a newly-added preset public ID (`<preset>-public`).
+    let mut claimed: HashSet<String> = byo
+        .providers
+        .iter()
+        .map(|p| p.id().to_owned())
+        .chain(byo.unavailable_ids.iter().cloned())
+        .collect();
+    let presets = crate::share_public::preset_providers();
+    if !presets.is_empty() {
+        let store = core.state.store.lock();
+        for p in &presets {
+            let blocked: bool = store
+                .conn
+                .query_row(
+                    "SELECT CASE
+                        WHEN EXISTS(SELECT 1 FROM share_provider_state WHERE provider = ?1) THEN 0
+                        WHEN ?2 THEN 1
+                        ELSE EXISTS(
+                            SELECT 1 FROM artifact_shares
+                            WHERE provider = ?1
+                              AND state IN ('active', 'pending_publish', 'pending_revoke', 'abandoned')
+                        )
+                     END",
+                    params![p.id(), byo.failed],
+                    |row| row.get(0),
+                )
+                .unwrap_or(true);
+            if blocked {
+                claimed.insert(p.id().to_owned());
+            }
+        }
+    }
+    out.extend(presets.into_iter().filter(|p| !claimed.contains(p.id())));
     out.extend(byo.providers);
     byo.providers = out;
     byo
@@ -2051,6 +2137,33 @@ pub(crate) fn normalize_base_mime(raw: &str) -> Option<&str> {
     .then_some(base)
 }
 
+/// Says that `what` is not there or cannot be read. The path and the system's own words go
+/// to the log.
+fn unreadable(what: &str, error: &anyhow::Error) -> anyhow::Error {
+    warn!(error = %format!("{error:#}"), "could not read what is to be shared");
+    if is_missing_error(error) {
+        anyhow!("{what} can’t be found. It may have been moved or deleted.")
+    } else {
+        anyhow!("{what} can’t be read.")
+    }
+}
+
+fn file_changed(how: &str) -> anyhow::Error {
+    debug!(how, "a file to be shared changed while it was being read");
+    anyhow!("This file changed while it was being read. Try again.")
+}
+
+/// Names the limit, so that the user can tell how much too large it is.
+pub(crate) fn too_large_to_share(limit: usize) -> String {
+    let (unit, name) = if limit < 1_000_000 {
+        (1_000.0, "KB")
+    } else {
+        (1_000_000.0, "MB")
+    };
+    let limit = (limit as f64 / unit * 10.0).round() / 10.0;
+    format!("This is too large to share. The limit is {limit} {name}.")
+}
+
 /// Validates a workspace file strictly within server-advertised [`DynamicPublishPolicy`].
 fn validate_public_media_payload(
     bytes: Vec<u8>,
@@ -2058,17 +2171,16 @@ fn validate_public_media_payload(
     path: Option<&Path>,
     policy: &DynamicPublishPolicy,
 ) -> std::result::Result<(Vec<u8>, &'static str, bool), PreflightError> {
-    const BAD_FMT: &str = "This format can't be published as a public link.";
     let reject = |msg: &str| PreflightError::SecurityOrPrivacy(anyhow!("{msg}"));
     let cap = policy.max_bytes.min(MAX_SHARE_BYTES);
     if bytes.is_empty() {
-        return Err(reject("Cannot share an empty artifact."));
+        return Err(reject("There’s nothing to share: this file is empty."));
     }
     if bytes.len() > cap {
-        return Err(reject("This file exceeds the public link size limit."));
+        return Err(reject(&too_large_to_share(cap)));
     }
     if is_blocked_archive_or_executable(&bytes, path) {
-        return Err(reject(BAD_FMT));
+        return Err(reject(PUBLIC_LINK_BAD_TYPE));
     }
     let sniffed = sniff_public_binary_mime(&bytes);
     // Refuse unrecognized extensions (e.g. `.bmp`, `.xml`) carrying binary media magic.
@@ -2076,9 +2188,9 @@ fn validate_public_media_payload(
         && path.and_then(extension_content_type).is_none()
         && sniffed.is_some()
     {
-        return Err(reject(BAD_FMT));
+        return Err(reject(PUBLIC_LINK_BAD_TYPE));
     }
-    let base = normalize_base_mime(detected).ok_or_else(|| reject(BAD_FMT))?;
+    let base = normalize_base_mime(detected).ok_or_else(|| reject(PUBLIC_LINK_BAD_TYPE))?;
     let binary = matches!(
         base,
         "image/png"
@@ -2094,18 +2206,18 @@ fn validate_public_media_payload(
         return if sniffed == Some(base) && policy.allows_mime(base) {
             Ok((bytes, detected, false))
         } else {
-            Err(reject(BAD_FMT))
+            Err(reject(PUBLIC_LINK_BAD_TYPE))
         };
     }
     if sniffed.is_some() || !policy.allows_mime(base) {
-        return Err(reject(BAD_FMT));
+        return Err(reject(PUBLIC_LINK_BAD_TYPE));
     }
-    let utf8 = normalize_plain_text_to_utf8(bytes).ok_or_else(|| reject(BAD_FMT))?;
+    let utf8 = normalize_plain_text_to_utf8(bytes).ok_or_else(|| reject(PUBLIC_LINK_BAD_TYPE))?;
     if utf8.len() > cap {
-        return Err(reject("This file exceeds the public link size limit."));
+        return Err(reject(&too_large_to_share(cap)));
     }
     if base == "image/svg+xml" && crate::files::image_type(&utf8) != Some("image/svg+xml") {
-        return Err(reject(BAD_FMT));
+        return Err(reject(PUBLIC_LINK_BAD_TYPE));
     }
     Ok((utf8, detected, true))
 }
@@ -2843,7 +2955,7 @@ pub(crate) fn verify_opened_handle_confinement(
     let handle_path =
         match opened_handle_real_path(file).map_err(PreflightError::SecurityOrPrivacy)? {
             OpenedHandlePath::DeletedAfterOpen => {
-                let err = anyhow!("Opened file was deleted or replaced during read");
+                let err = file_changed("deleted or replaced");
                 return Err(if is_live_or_update {
                     PreflightError::Transient(err)
                 } else {
@@ -2856,7 +2968,7 @@ pub(crate) fn verify_opened_handle_confinement(
     // Security boundaries FIRST: violations ALWAYS return `SecurityOrPrivacy`.
     if confine_to_workspace && !handle_path.starts_with(canonical_ws_root) {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Refusing to share file whose opened handle resolved outside the workspace"
+            "Only files in this thread’s workspace can be shared."
         )));
     }
     let handle_str = handle_path.to_string_lossy();
@@ -2870,21 +2982,21 @@ pub(crate) fn verify_opened_handle_confinement(
         ) == Class::RestrictedEdit
     {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Refusing to share file whose opened handle resolved inside a protected directory"
+            "Files in this folder are protected and can’t be shared."
         )));
     }
     if let Some(root) = core_root
         && handle_path.starts_with(root)
     {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Refusing to share file whose opened handle resolved inside River Pilot's data directory"
+            "River Pilot’s own files can’t be shared."
         )));
     }
 
     // Exact canonical identity LAST (now that `handle_path` is proven inside clean boundaries):
     // during live-sync/update, an in-workspace rename (e.g. Emacs `file~`) is transient churn.
     if handle_path != canonical {
-        let err = anyhow!("Opened file handle resolved outside expected canonical path");
+        let err = file_changed("moved");
         return Err(if is_live_or_update {
             PreflightError::Transient(err)
         } else {
@@ -2926,7 +3038,7 @@ fn read_verified_file(
     ) == Class::RestrictedEdit
     {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Refusing to share file inside a protected or restricted directory"
+            "Files in this folder are protected and can’t be shared."
         )));
     }
 
@@ -2938,7 +3050,14 @@ fn read_verified_file(
             if expected_canonical_path.is_some() && is_missing_error(&err) {
                 PreflightError::Transient(err)
             } else {
-                PreflightError::SecurityOrPrivacy(err)
+                // Without a thread's folder, it is the one the file is in.
+                let is_own = Path::new(&expanded_target).parent() == Some(cwd_path);
+                let what = if is_own {
+                    "This file"
+                } else {
+                    "This thread’s folder"
+                };
+                PreflightError::SecurityOrPrivacy(unreadable(what, &err))
             }
         })?;
     let canonical_ws_root = river_pilot_harness::policy::workspace_root(cwd_path)
@@ -2959,7 +3078,7 @@ fn read_verified_file(
         || path_traverses_symlink(&canonical_ws_root, &joined);
     if traverses_symlink {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Refusing to share file through a symbolic link"
+            "This path includes a symbolic link. Share the original file instead."
         )));
     }
 
@@ -2969,7 +3088,10 @@ fn read_verified_file(
             if expected_canonical_path.is_some() && is_missing_error(&err) {
                 return Err(PreflightError::Transient(err));
             }
-            return Err(PreflightError::SecurityOrPrivacy(err));
+            return Err(PreflightError::SecurityOrPrivacy(unreadable(
+                "This file",
+                &err,
+            )));
         }
     };
 
@@ -2978,7 +3100,7 @@ fn read_verified_file(
         && !canonical.starts_with(&canonical_ws_root)
     {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Refusing to share file outside the workspace"
+            "Only files in this thread’s workspace can be shared."
         )));
     }
 
@@ -3006,7 +3128,7 @@ fn read_verified_file(
         || protected.is_sensitive_path(&canonical)
     {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Refusing to share file inside a protected or restricted directory"
+            "Files in this folder are protected and can’t be shared."
         )));
     }
     let core_root = Some(river_pilot_installer::ipc::strip_windows_verbatim(
@@ -3016,7 +3138,7 @@ fn read_verified_file(
         && canonical.starts_with(root)
     {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Refusing to share file inside River Pilot's data directory"
+            "River Pilot’s own files can’t be shared."
         )));
     }
 
@@ -3029,7 +3151,7 @@ fn read_verified_file(
             {
                 PreflightError::Transient(err)
             } else {
-                PreflightError::SecurityOrPrivacy(err)
+                PreflightError::SecurityOrPrivacy(unreadable("This file", &err))
             }
         })?;
     let stamp_before = FileStabilityStamp::from_metadata(&metadata);
@@ -3046,7 +3168,7 @@ fn read_verified_file(
     )?;
     if metadata.len() > MAX_SHARE_BYTES as u64 {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Artifact exceeds the {MAX_SHARE_BYTES} byte sharing limit"
+            too_large_to_share(MAX_SHARE_BYTES)
         )));
     }
     let mut bytes = Vec::with_capacity((metadata.len() as usize).min(1024 * 1024));
@@ -3055,33 +3177,32 @@ fn read_verified_file(
         .read_to_end(&mut bytes)
         .with_context(|| format!("Reading shared file {}", canonical.display()))
         .map_err(|err| {
+            let told = unreadable("This file", &err);
             if is_transient_io_error(&err) {
-                PreflightError::Transient(err)
+                PreflightError::Transient(told)
             } else {
-                PreflightError::SecurityOrPrivacy(err)
+                PreflightError::SecurityOrPrivacy(told)
             }
         })?;
     if bytes.len() > MAX_SHARE_BYTES {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "Artifact exceeds the {MAX_SHARE_BYTES} byte sharing limit"
+            too_large_to_share(MAX_SHARE_BYTES)
         )));
     }
     let after = file
         .metadata()
         .with_context(|| format!("Inspecting shared file {} after read", canonical.display()))
         .map_err(|err| {
+            let told = unreadable("This file", &err);
             if expected_canonical_path.is_some() || is_transient_io_error(&err) {
-                PreflightError::Transient(err)
+                PreflightError::Transient(told)
             } else {
-                PreflightError::SecurityOrPrivacy(err)
+                PreflightError::SecurityOrPrivacy(told)
             }
         })?;
     let stamp_after = FileStabilityStamp::from_metadata(&after);
     if stamp_after != stamp_before || bytes.len() as u64 != after.len() {
-        return Err(PreflightError::Transient(anyhow!(
-            "Shared file {} changed while reading; retry",
-            canonical.display()
-        )));
+        return Err(PreflightError::Transient(file_changed("edited")));
     }
 
     let filename = canonical
@@ -3256,13 +3377,13 @@ fn preflight_share_blocking(
         };
         let thread_cwd = if let Some(tid) = thread_id {
             let Some(thread) = reader.find_thread(tid).map_err(PreflightError::Transient)? else {
-                return Err(phase1_err(format!(
-                    "Thread {tid} is unavailable for sharing"
-                )));
+                return Err(phase1_err(
+                    "This item’s thread is no longer available.".into(),
+                ));
             };
             if thread.deleted || is_thread_blocked_for_sharing(&thread) {
                 return Err(phase1_err(
-                    "Private or restricted threads cannot be shared".into(),
+                    "Items in private or restricted threads can’t be shared.".into(),
                 ));
             }
             if let Some((peer_actor, policy)) = peer_policy
@@ -3282,26 +3403,26 @@ fn preflight_share_blocking(
             ShareTargetKind::Brief | ShareTargetKind::Plan => {
                 let artifact = reader.plan(target_ref).map_err(PreflightError::Transient)?;
                 if artifact.is_null() {
-                    return Err(phase1_err(format!("Artifact {target_ref} not found")));
+                    return Err(phase1_err(ITEM_GONE.into()));
                 }
                 let Some(owner_tid) = artifact["threadId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                 else {
-                    return Err(phase1_err("Artifact is missing its owning thread".into()));
+                    return Err(phase1_err(ITEM_GONE.into()));
                 };
                 let Some(owner_thread) = reader
                     .find_thread(&owner_tid)
                     .map_err(PreflightError::Transient)?
                 else {
                     return Err(phase1_err(
-                        "Artifact's owning thread is unavailable for sharing".into(),
+                        "This item’s thread is no longer available.".into(),
                     ));
                 };
                 if owner_thread.deleted || is_thread_blocked_for_sharing(&owner_thread) {
                     return Err(phase1_err(
-                        "Private or restricted threads cannot be shared".into(),
+                        "Items in private or restricted threads can’t be shared.".into(),
                     ));
                 }
                 if !reader.owns(&owner_thread) {
@@ -3315,13 +3436,13 @@ fn preflight_share_blocking(
                     )));
                 }
                 if artifact["trashed"] == true {
-                    return Err(phase1_err("Trashed artifacts cannot be shared".into()));
+                    return Err(phase1_err(
+                        "This is in the trash. Restore it to share it.".into(),
+                    ));
                 }
                 let expected_kind = target_kind.as_str();
                 if artifact["kind"].as_str() != Some(expected_kind) {
-                    return Err(phase1_err(format!(
-                        "Artifact {target_ref} is not a {expected_kind}"
-                    )));
+                    return Err(phase1_err(format!("This item isn’t a {expected_kind}.")));
                 }
                 if let Some(caller_tid) = agent_caller_tid
                     && caller_tid != owner_tid
@@ -3418,7 +3539,7 @@ fn preflight_share_blocking(
                 .map_err(PreflightError::SecurityOrPrivacy)?;
             if serialized.bytes.len() > MAX_SHARE_BYTES {
                 return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                    "Artifact exceeds the {MAX_SHARE_BYTES} byte sharing limit"
+                    too_large_to_share(MAX_SHARE_BYTES)
                 )));
             }
             (
@@ -3445,11 +3566,11 @@ fn preflight_share_blocking(
         if target_kind == ShareTargetKind::File {
             validate_public_media_payload(bytes, content_type, canonical_path.as_deref(), policy)?
         } else {
-            let cap = policy.max_bytes.min(MAX_SHARE_BYTES);
+            // Its size is checked below, once its images are in.
             let base = normalize_base_mime(content_type).unwrap_or("");
-            if bytes.is_empty() || bytes.len() > cap || !policy.allows_mime(base) {
+            if bytes.is_empty() || !policy.allows_mime(base) {
                 return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                    "This format or size can't be published as a public link."
+                    PUBLIC_LINK_BAD_TYPE
                 )));
             }
             (bytes, content_type, true)
@@ -3465,7 +3586,7 @@ fn preflight_share_blocking(
         })?;
         if transcoded.len() > MAX_SHARE_BYTES {
             return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                "Artifact exceeds the {MAX_SHARE_BYTES} byte sharing limit"
+                too_large_to_share(MAX_SHARE_BYTES)
             )));
         }
         (transcoded, content_type, true)
@@ -3481,13 +3602,13 @@ fn preflight_share_blocking(
         for text in texts {
             if text_references_withheld(text, &withheld) {
                 return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                    "Artifact references private or withheld thread data and cannot be shared"
+                    "This mentions a private or restricted thread, so it can’t be shared."
                 )));
             }
         }
         if bytes_reference_withheld(&bytes, &withheld) {
             return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                "Artifact references private or withheld thread data and cannot be shared"
+                "This mentions a private or restricted thread, so it can’t be shared."
             )));
         }
     }
@@ -3515,11 +3636,11 @@ fn preflight_share_blocking(
             ..PublishedDocument::default()
         },
     };
-    if let Some(policy) = media_policy
-        && bytes.len() > policy.max_bytes.min(MAX_SHARE_BYTES)
+    if let Some(cap) = media_policy.map(|policy| policy.max_bytes.min(MAX_SHARE_BYTES))
+        && bytes.len() > cap
     {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-            "This file exceeds the public link size limit."
+            too_large_to_share(cap)
         )));
     }
     let upload_sha256 = hex::encode(Sha256::digest(&bytes));
@@ -3541,12 +3662,12 @@ fn preflight_share_blocking(
         {
             let Some(thread) = reader.find_thread(tid).map_err(PreflightError::Transient)? else {
                 return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                    "Thread {tid} is unavailable for sharing"
+                    "This item’s thread is no longer available."
                 )));
             };
             if thread.deleted || is_thread_blocked_for_sharing(&thread) {
                 return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                    "Private or restricted threads cannot be shared"
+                    "Items in private or restricted threads can’t be shared."
                 )));
             }
         }
@@ -3554,9 +3675,7 @@ fn preflight_share_blocking(
         if privacy_watermark_moved_since(core, &reader, start_watermark)
             .map_err(PreflightError::Transient)?
         {
-            return Err(PreflightError::Transient(anyhow!(
-                "Thread privacy changed while preparing share; retry"
-            )));
+            return Err(PreflightError::Transient(anyhow!(PREPARE_AGAIN)));
         }
     }
 
@@ -3949,16 +4068,25 @@ fn to_share_view(
     } else {
         None
     };
-    let revoke_note = found.and_then(|p| p.revoke_note()).map(str::to_owned);
-    let url = if record.state == ShareState::SubmittedPending
-        || record.moderation_state == Some(ShareModerationState::Unavailable)
-    {
+    let is_unavailable = record.moderation_state == Some(ShareModerationState::Unavailable);
+    // Nothing is left to revoke, and why a copy may be kept must not read as the reason.
+    let revoke_note = found
+        .filter(|_| !is_unavailable)
+        .and_then(|p| p.revoke_note())
+        .map(str::to_owned);
+    let url = if record.state == ShareState::SubmittedPending || is_unavailable {
         String::new()
     } else {
         record.url
     };
-    let status_message = (record.moderation_state == Some(ShareModerationState::Unavailable))
-        .then(|| "This link is unavailable.".to_owned());
+    let status_message = is_unavailable.then(|| "This link is unavailable.".to_owned());
+    let revoke_error = core
+        .state
+        .shares
+        .stalled_revokes
+        .lock()
+        .get(&record.id)
+        .map(ToString::to_string);
     ShareView {
         id: record.id,
         host: record.host,
@@ -3982,6 +4110,7 @@ fn to_share_view(
         state: record.state,
         moderation_state: record.moderation_state,
         status_message,
+        revoke_error,
         updated_at: record.updated_at,
     }
 }
@@ -4499,7 +4628,16 @@ pub(crate) async fn execute_remote_revoke_once(
         })
         .flatten();
 
-    match provider.revoke(core, req).await {
+    let answer = provider.revoke(core, req).await;
+    let stalled = answer
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref())
+        .copied();
+    if core.state.shares.note_stalled_revoke(share_id, stalled) {
+        emit_changed(core, row.thread_id.as_deref(), share_id);
+    }
+    match answer {
         Ok(()) => {
             if let Some(until) = grace_deadline
                 && call_started_instant < until
@@ -5148,7 +5286,11 @@ pub(crate) async fn revoke_all_shares(core: &Core) -> Result<()> {
                     ))
                 }
                 Ok(Ok(RevokeOutcome::RetryableError | RevokeOutcome::NeedsAnotherPass)) => {
-                    Err(anyhow!("remote revocation failed for share {id}"))
+                    let stalled = core.state.shares.stalled_revokes.lock().get(&id).copied();
+                    Err(stalled.map_or_else(
+                        || anyhow!("remote revocation failed for share {id}"),
+                        anyhow::Error::from,
+                    ))
                 }
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(anyhow!("timed out revoking share {id}")),
@@ -5609,22 +5751,32 @@ fn settle_uncertain_upload_error(
                 let privacy_or_gone = is_share_row_blocked(store, base)?
                     || privacy_watermark_moved_since(core, store, start_watermark)?
                     || is_history_deletion_fenced(core);
-                if ctx.unavailable
+                let clean_pre_upload_abort = !ctx.new_uncertain_upload
+                    && ctx.is_new_publish
+                    && current.as_ref().is_some_and(|r| {
+                        matches!(
+                            r.state,
+                            ShareState::PendingPublish | ShareState::PendingRevoke
+                        ) && r.remote_id.is_none()
+                    });
+                if (ctx.unavailable
                     && ctx.is_new_publish
                     && !privacy_or_gone
                     && current
                         .as_ref()
-                        .is_some_and(|r| r.state == ShareState::PendingPublish)
+                        .is_some_and(|r| r.state == ShareState::PendingPublish))
+                    || clean_pre_upload_abort
                 {
                     let revoked_at = monotonic_now_ms();
+                    let mod_state = if ctx.unavailable { "unavailable" } else { "" };
                     store.conn.execute(
                         "UPDATE artifact_shares
-                         SET state = 'revoked', moderation_state = 'unavailable', live_sync = 0, url = '',
+                         SET state = 'revoked', moderation_state = ?4, live_sync = 0, url = '',
                              upload_in_flight = 0, audience_change_in_flight = 0,
                              upload_uncertain = 0, revoked_at_ms = coalesce(revoked_at_ms, ?2),
                              updated_at = max(updated_at, ?3)
-                         WHERE id = ?1 AND state = 'pending_publish'",
-                        params![base.id, revoked_at, updated_at],
+                         WHERE id = ?1 AND state IN ('pending_publish', 'pending_revoke')",
+                        params![base.id, revoked_at, updated_at, mod_state],
                     )?;
                     crate::store::sync_flag_schema_version_conn(&store.conn)?;
                     return Ok((UploadErrorSettlement::Unavailable, base.revoke_generation));
@@ -6594,10 +6746,10 @@ fn authorize_share_for_caller(
                 bail!("Agents may only access shares belonging to the current thread");
             };
             let Some(thread) = owner_thread else {
-                bail!("Share not found");
+                bail!(LINK_GONE);
             };
             if thread.deleted || is_thread_blocked_for_sharing(thread) {
-                bail!("Share not found");
+                bail!(LINK_GONE);
             }
             if tid != caller_thread_id {
                 bail!("Agents may only access shares belonging to the current thread");
@@ -6619,7 +6771,7 @@ async fn load_share_for_caller(
             if matches!(caller, ShareCaller::Peer { .. }) {
                 bail!("Not available on this host");
             }
-            bail!("Share not found");
+            bail!(LINK_GONE);
         };
         let owner_thread = match row.thread_id.as_deref().filter(|s| !s.is_empty()) {
             Some(tid) => reader.find_thread(tid)?,
@@ -6686,7 +6838,7 @@ async fn require_dynamic_policy(
     match provider.dynamic_publish_policy(core).await {
         None => Ok(None),
         Some(Ok(policy)) if policy.publish_enabled => Ok(Some(policy)),
-        Some(Ok(_)) | Some(Err(_)) => bail!("Public sharing is currently unavailable."),
+        Some(Ok(_)) | Some(Err(_)) => bail!(PUBLIC_LINKS_OFF),
     }
 }
 
@@ -6727,6 +6879,13 @@ fn confirmation_digest_for(
     (hex::encode(hasher.finalize()), account_binding)
 }
 
+/// Names the request for a public link that an approval's `text` holds as arguments.
+pub(crate) fn public_link_request(text: &str) -> Option<String> {
+    let arguments: Value = serde_json::from_str(text.strip_prefix("share_artifact\n")?).ok()?;
+    let title = arguments["title"].as_str()?;
+    (arguments["defaultDecline"] == true).then(|| format!("Create a public link: {title}"))
+}
+
 /// Canonical SHA-256 key over `share_artifact` arguments so approval bindings
 /// stay strictly scoped to one exact `(thread_id, args)` invocation.
 pub(crate) fn share_approval_args_key(arguments: &Value) -> String {
@@ -6750,8 +6909,15 @@ pub(crate) fn share_approval_args_key(arguments: &Value) -> String {
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
-pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
-    let registered = providers(core);
+pub(crate) async fn share_providers_workflow(core: &Core, input: &Value) -> Result<Value> {
+    let supports_public_snapshots = input
+        .get("publicSnapshots")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let registered: Vec<_> = providers(core)
+        .into_iter()
+        .filter(|provider| supports_public_snapshots || !provider.is_public_snapshot_provider())
+        .collect();
     let statuses = join_all(registered.iter().map(|provider| provider.status(core))).await;
     let policies = join_all(
         registered
@@ -6763,8 +6929,9 @@ pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
     for ((provider, status), policy) in registered.into_iter().zip(statuses).zip(policies) {
         let public_policy = match policy {
             None => None,
-            Some(Ok(p)) if p.publish_enabled => Some(p),
-            // Fail closed: hide dynamic public providers until server enables them.
+            Some(Ok(p)) if supports_public_snapshots && p.publish_enabled => Some(p),
+            // Fail closed: hide dynamic public providers from clients lacking
+            // confirmation-digest/pending-moderation support or when disabled.
             Some(Ok(_)) | Some(Err(_)) => continue,
         };
         let audience_kind = provider.default_audience_kind();
@@ -6833,6 +7000,10 @@ pub(crate) async fn share_list_workflow(
         .map(str::to_owned);
     let include_revoked = input
         .get("includeRevoked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_public_snapshots = input
+        .get("publicSnapshots")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
@@ -6981,7 +7152,13 @@ pub(crate) async fn share_list_workflow(
                 } else {
                     false
                 };
-                to_share_view(&core_for_hash, &available, row, changed)
+                let mut view = to_share_view(&core_for_hash, &available, row, changed);
+                if !supports_public_snapshots && view.state == ShareState::SubmittedPending {
+                    // Legacy windows only enable Revoke when `state == "active"`, and disable
+                    // Copy/Open while `url` is empty; keep `moderationState`/`statusMessage`.
+                    view.state = ShareState::Active;
+                }
+                view
             })
             .collect()
     })
@@ -7188,7 +7365,7 @@ fn ensure_paths_confirmed(
                  the user to share it themselves with Share, which lets them decide about each."
             ),
             _ => format!(
-                "This document names places on your computers that you haven’t confirmed: {new}. \
+                "This document includes personal file paths that you haven’t confirmed: {new}. \
                  Open Share again to check them. If it doesn’t list them, update River Pilot."
             ),
         }
@@ -7199,7 +7376,13 @@ fn ensure_paths_confirmed(
 /// The pictures a share through `provider` may hold: those the user picked.
 fn image_rules(provider: Option<&dyn ShareProvider>, choices: Option<&ImageChoices>) -> ImageRules {
     let max_bytes = provider.and_then(ShareProvider::max_image_bytes);
-    let label = provider.map_or("These", ShareProvider::label);
+    let label = provider.map_or("These", |provider| {
+        if provider.is_public_snapshot_provider() {
+            "Public"
+        } else {
+            provider.label()
+        }
+    });
     ImageRules {
         max_bytes: max_bytes.ok_or_else(|| format!("{label} links can’t include images yet.")),
         approved: choices
@@ -7336,7 +7519,7 @@ async fn share_preview_workflow(
 ) -> Result<Value> {
     ensure!(
         !is_history_deletion_fenced(core),
-        "Sharing is unavailable while local history deletion or reset is in progress"
+        "You can’t share while River Pilot is deleting its history."
     );
     let target = share_target(workflow_thread_id, input, caller)?;
     let provider = find_provider(core, input.get("provider").and_then(Value::as_str))?;
@@ -7347,15 +7530,16 @@ async fn share_preview_workflow(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // An earlier window has no way to offer them.
-    let can_pick = input
-        .get("images")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let picked = if input.get("images").is_some_and(|v| !v.is_boolean()) {
         image_choices(input)?
     } else {
         None
     };
+    let can_pick = picked.is_some()
+        || input
+            .get("images")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     // A new link asks about everything, also when this document has a link the
     // window does not know of, since the new one can reach more people.
     let link = match input.get("shareId").and_then(Value::as_str) {
@@ -7364,7 +7548,7 @@ async fn share_preview_workflow(
     };
     let chosen = link.as_ref().and_then(|row| row.images.as_ref());
     let mut rules = image_rules(Some(provider.as_ref()), picked.as_ref().or(chosen));
-    rules.thumbnails = can_pick || picked.is_some();
+    rules.thumbnails = can_pick;
     let preflight = preflight_share_classified(
         core,
         caller,
@@ -7408,6 +7592,7 @@ async fn share_preview_workflow(
         ),
         "paths": preflight.local_paths.difference(&known).collect::<Vec<_>>(),
         "title": preflight.title,
+        "filename": preflight.filename,
         "contentType": preflight.content_type,
         "sizeBytes": preflight.bytes.len(),
         "payloadSha256": preflight.upload_sha256,
@@ -7425,7 +7610,7 @@ pub(crate) async fn share_create_workflow(
 ) -> Result<Value> {
     ensure!(
         !is_history_deletion_fenced(core),
-        "Sharing is unavailable while local history deletion or reset is in progress"
+        "You can’t share while River Pilot is deleting its history."
     );
 
     let provider_id = input.get("provider").and_then(Value::as_str);
@@ -7467,7 +7652,7 @@ pub(crate) async fn share_create_workflow(
 
     ensure!(
         !is_history_deletion_fenced(core),
-        "Sharing is unavailable while local history deletion or reset is in progress"
+        "You can’t share while River Pilot is deleting its history."
     );
 
     let picked = match caller {
@@ -7511,13 +7696,10 @@ pub(crate) async fn share_create_workflow(
         &preflight,
     );
     if dynamic_policy.is_some() && provided_digest.is_none() {
-        bail!("Review and confirm the public snapshot before publishing.");
+        bail!("Open Share in River Pilot to review this and create a public link.");
     }
     if let Some(given) = provided_digest {
-        ensure!(
-            given.eq_ignore_ascii_case(&actual_digest),
-            "The item or sharing settings changed. Review again."
-        );
+        ensure!(given.eq_ignore_ascii_case(&actual_digest), REVIEW_AGAIN);
     }
     let keep = |choices: Option<&ImageChoices>| {
         let choices = picked.as_ref().or(choices).cloned();
@@ -7554,9 +7736,8 @@ pub(crate) async fn share_create_workflow(
         }
     }
     ensure!(
-        confirmed_account_binding.is_none()
-            || provider.confirmation_account_binding(core) == confirmed_account_binding,
-        "The item or sharing settings changed. Review again."
+        provider.confirmation_account_binding(core) == confirmed_account_binding,
+        REVIEW_AGAIN
     );
 
     let initial_audience_label = provider.audience_label(audience_kind, &audience_emails);
@@ -7588,14 +7769,14 @@ pub(crate) async fn share_create_workflow(
             store.atomically("begin_share_create_upload", |store| {
                 ensure!(
                     !is_history_deletion_fenced(core),
-                    "Sharing is unavailable while local history deletion or reset is in progress"
+                    "You can’t share while River Pilot is deleting its history."
                 );
                 if let Some(tid) = preflight.thread_id.as_deref() {
                     let Some(t) = store.find_thread(tid)? else {
-                        bail!("Thread {tid} is unavailable for sharing");
+                        bail!("This item’s thread is no longer available.");
                     };
                     if t.deleted || is_thread_blocked_for_sharing(&t) {
-                        bail!("Private or restricted threads cannot be shared");
+                        bail!("Items in private or restricted threads can’t be shared.");
                     }
                     if let ShareCaller::Peer { actor, policy } = caller {
                         ensure!(store.owns(&t), "Share it from the host that owns it");
@@ -7608,10 +7789,10 @@ pub(crate) async fn share_create_workflow(
                     &preflight.target_ref,
                     preflight.thread_id.as_deref(),
                 )? {
-                    bail!("Artifact is trashed or unavailable for sharing");
+                    bail!("This is in the trash or no longer available.");
                 }
                 if privacy_watermark_moved_since(core, store, preflight.start_watermark)? {
-                    bail!("Thread privacy changed while preparing share; retry");
+                    bail!(PREPARE_AGAIN);
                 }
                 let byo = &core.state.shares.byo;
                 byo.ensure_publish_allowed(provider.id(), byo_gen)?;
@@ -7625,17 +7806,15 @@ pub(crate) async fn share_create_workflow(
                         if (dynamic_policy.is_some() && !caps.live_updates)
                             || row.state == ShareState::SubmittedPending
                         {
-                            bail!(
-                                "An active public link already exists for this item; revoke it before publishing a new version."
-                            );
+                            bail!(PUBLIC_LINK_EXISTS);
                         }
                         let orig_thread = match row.thread_id.as_deref().filter(|s| !s.is_empty()) {
                             Some(orig_tid) => {
                                 let Some(orig) = store.find_thread(orig_tid)? else {
-                                    bail!("Original share thread is unavailable");
+                                    bail!("This item’s thread is no longer available.");
                                 };
                                 if orig.deleted || is_thread_blocked_for_sharing(&orig) {
-                                    bail!("Private or restricted threads cannot be shared");
+                                    bail!("Items in private or restricted threads can’t be shared.");
                                 }
                                 Some(orig)
                             }
@@ -7747,9 +7926,18 @@ pub(crate) async fn share_create_workflow(
                             images: keep(None),
                             sent_sha256: String::new(),
                             had_images: sends_images,
-                            moderation_state: None,
+                            // An upload cut short leaves this row, which is still a public one.
+                            moderation_state: provider
+                                .is_public_snapshot_provider()
+                                .then_some(ShareModerationState::Scanning),
                         };
                         upsert_share_conn(&store.conn, &intent)?;
+                        if provider.is_public_snapshot_provider() {
+                            store.conn.execute(
+                                "INSERT OR IGNORE INTO share_provider_state(provider, body) VALUES(?1, '{\"version\":1,\"shares\":{}}')",
+                                [provider.id()],
+                            )?;
+                        }
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
                         Ok((
                             new_id,
@@ -7815,12 +8003,11 @@ pub(crate) async fn share_create_workflow(
         let _prelim_guard = prelim_guard;
         let _extra_guard = extra_guard;
         let outcome = async move {
-            let remote_result = if upload.expected_account_binding.is_some()
-                && provider.confirmation_account_binding(&task_core)
-                    != upload.expected_account_binding
+            let remote_result = if provider.confirmation_account_binding(&task_core)
+                != upload.expected_account_binding
             {
                 Err(PreUploadError(anyhow!(
-                    "The item or sharing settings changed. Review again."
+                    REVIEW_AGAIN
                 ))
                 .into())
             } else if existing_remote_id.is_some() {
@@ -7999,7 +8186,7 @@ pub(crate) async fn share_create_workflow(
                     .remove(&record.id);
                 emit_changed(&task_core, record.thread_id.as_deref(), &record.id);
                 spawn_pending_revoke_worker(&task_core, record.id);
-                bail!("Share was revoked or thread privacy changed while publishing");
+                bail!("Something changed while the link was being created, so it won’t be kept.");
             }
 
             if record.state == ShareState::SubmittedPending {
@@ -8035,7 +8222,7 @@ pub(crate) async fn share_update_workflow(
 ) -> Result<Value> {
     ensure!(
         !is_history_deletion_fenced(core),
-        "Sharing is unavailable while local history deletion or reset is in progress"
+        "You can’t share while River Pilot is deleting its history."
     );
     let id = input
         .get("id")
@@ -8050,7 +8237,7 @@ pub(crate) async fn share_update_workflow(
 
     ensure!(
         !is_history_deletion_fenced(core),
-        "Sharing is unavailable while local history deletion or reset is in progress"
+        "You can’t share while River Pilot is deleting its history."
     );
     let row = load_share_for_caller(core, id, caller).await?;
     ensure!(
@@ -8073,9 +8260,7 @@ pub(crate) async fn share_update_workflow(
         false
     };
     if is_static_public {
-        bail!(
-            "Public links are static snapshots and cannot be updated in place; revoke and publish a new snapshot."
-        );
+        bail!(PUBLIC_LINK_FIXED);
     }
     let preflight = match preflight_share_classified(
         core,
@@ -8152,10 +8337,10 @@ pub(crate) async fn share_update_workflow(
             store.atomically("begin_manual_share_update", |store| {
                 ensure!(
                     !is_history_deletion_fenced(core),
-                    "Sharing is unavailable while local history deletion or reset is in progress"
+                    "You can’t share while River Pilot is deleting its history."
                 );
                 let Some(latest) = get_share(store, id)? else {
-                    bail!("Share not found");
+                    bail!(LINK_GONE);
                 };
                 ensure!(
                     latest.state == ShareState::Active,
@@ -8163,10 +8348,10 @@ pub(crate) async fn share_update_workflow(
                 );
                 if let Some(tid) = latest.thread_id.as_deref() {
                     let Some(t) = store.find_thread(tid)? else {
-                        bail!("Thread {tid} is unavailable for sharing");
+                        bail!("This item’s thread is no longer available.");
                     };
                     if t.deleted || is_thread_blocked_for_sharing(&t) {
-                        bail!("Private or restricted threads cannot be shared");
+                        bail!("Items in private or restricted threads can’t be shared.");
                     }
                 }
                 if is_target_artifact_unavailable(
@@ -8175,10 +8360,10 @@ pub(crate) async fn share_update_workflow(
                     &latest.target_ref,
                     latest.thread_id.as_deref(),
                 )? {
-                    bail!("Artifact is trashed or unavailable for sharing");
+                    bail!("This is in the trash or no longer available.");
                 }
                 if privacy_watermark_moved_since(core, store, preflight.start_watermark)? {
-                    bail!("Thread privacy changed while preparing share update; retry");
+                    bail!(PREPARE_AGAIN);
                 }
                 let had_prior_uncertain = latest.upload_uncertain;
                 let upload_started_at_ms = monotonic_now_ms_at_least(parse_utc_ms(&latest.updated_at).unwrap_or(0));
@@ -8375,7 +8560,7 @@ pub(crate) async fn share_set_live_sync_workflow(
     if live_sync {
         ensure!(
             !is_history_deletion_fenced(core),
-            "Sharing is unavailable while local history deletion or reset is in progress"
+            "You can’t share while River Pilot is deleting its history."
         );
     }
 
@@ -8423,7 +8608,7 @@ pub(crate) async fn share_set_live_sync_workflow(
         let mut store = core.state.store.lock();
         store.atomically("set_share_live_sync", |store| {
             let Some(latest) = get_share(store, id)? else {
-                bail!("Share not found");
+                bail!(LINK_GONE);
             };
             ensure!(
                 latest.state == ShareState::Active,
@@ -8739,7 +8924,7 @@ pub(crate) async fn agent_share_refusal(
     let is_public_static = dynamic_policy.is_some() && !provider.capabilities().live_updates;
     if args.live_sync.unwrap_or(false) && !provider.capabilities().live_updates {
         return Some(if is_public_static {
-            "Public links are static snapshots and do not support live sync.".to_owned()
+            "Public links don’t support Live sync.".to_owned()
         } else {
             format!(
                 "Share provider {} does not support live updates",
@@ -8759,10 +8944,7 @@ pub(crate) async fn agent_share_refusal(
     if let Some(ref row) = known
         && (is_public_static || row.state == ShareState::SubmittedPending)
     {
-        return Some(
-            "An active public link already exists for this item; revoke it before publishing a new version."
-                .to_owned(),
-        );
+        return Some(PUBLIC_LINK_EXISTS.to_owned());
     }
     let known = known.filter(|row| {
         row.thread_id.as_deref() == Some(thread_id) && !reaches_more(row, audience, &emails)
@@ -8795,17 +8977,17 @@ pub(crate) async fn agent_share_refusal(
 }
 
 /// Enriches a `share_artifact(op="publish")` approval card and returns
-/// `(canonical_arguments, human_only, optional_byte_bound_approval_binding)`.
+/// `(canonical_arguments, human_only, optional_byte_bound_approval_binding, require_digest_echo)`.
 pub(crate) async fn prepare_share_approval(
     core: &Core,
     thread_id: &str,
     arguments: Value,
-) -> (Value, bool, Option<String>) {
+) -> (Value, bool, Option<String>, bool) {
     let Ok(args) = serde_json::from_value::<ShareArtifactArgs>(arguments.clone()) else {
-        return (arguments, false, None);
+        return (arguments, false, None, false);
     };
     if args.op != ShareToolOp::Publish {
-        return (arguments, false, None);
+        return (arguments, false, None, false);
     }
 
     let mut out = serde_json::Map::new();
@@ -8869,6 +9051,8 @@ pub(crate) async fn prepare_share_approval(
             if kind == ShareAudienceKind::AnyoneWithLink {
                 human_only = true;
             }
+        } else {
+            human_only = true;
         }
     }
 
@@ -8876,6 +9060,7 @@ pub(crate) async fn prepare_share_approval(
         Some(p) => require_dynamic_policy(core, p).await.ok(),
         None => Some(None),
     };
+    let require_digest_echo = !matches!(dynamic_policy, Some(None));
     let mut binding = None;
 
     if let (Some(kind), Some(tref), Some(dynamic_policy)) =
@@ -8896,6 +9081,9 @@ pub(crate) async fn prepare_share_approval(
         } else {
             None
         };
+        let view_origin = dynamic_policy
+            .as_ref()
+            .and_then(|policy| policy.public_view_origin.clone());
         if let Ok(preflight) = preflight_share_classified(
             core,
             ShareCaller::Agent {
@@ -8938,6 +9126,14 @@ pub(crate) async fn prepare_share_approval(
                 );
                 out.insert("confirmationDigest".into(), json!(digest));
                 binding = Some(digest);
+                if require_digest_echo {
+                    // `Action::Approve` must echo the digest, so only an explicit click on
+                    // this button may allow it; Return declines.
+                    out.insert("defaultDecline".into(), json!(true));
+                    out.insert("confirmActionLabel".into(), json!("Create public link"));
+                    out.insert("filename".into(), json!(preflight.filename));
+                    out.insert("publicViewOrigin".into(), json!(view_origin));
+                }
 
                 let target_identity = preflight.identity();
                 let source_key = compute_source_key(&core.state.host, kind, &target_identity);
@@ -9010,7 +9206,7 @@ pub(crate) async fn prepare_share_approval(
         }
     }
 
-    (Value::Object(out), human_only, binding)
+    (Value::Object(out), human_only, binding, require_digest_echo)
 }
 
 #[cfg(test)]
@@ -9068,6 +9264,7 @@ pub(crate) async fn share_artifact_tool(
                 "targetKind": args.target_kind,
                 "targetRef": args.target_ref,
                 "includeRevoked": args.include_revoked.unwrap_or(false),
+                "publicSnapshots": true,
             });
             share_list_workflow(core, thread_id, &list_input, caller, None).await
         }
@@ -9269,7 +9466,7 @@ pub(crate) fn execute_workflow<'a>(
             ShareCaller::LocalUser
         };
         match operation {
-            "share_providers" => share_providers_workflow(core).await,
+            "share_providers" => share_providers_workflow(core, &input).await,
             "share_list" => {
                 share_list_workflow(core, thread_id, &input, caller, snapshot_withheld).await
             }

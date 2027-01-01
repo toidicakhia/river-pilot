@@ -53,6 +53,9 @@ mod single_instance;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod startup;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod swipe;
 #[cfg(feature = "desktop-test")]
 mod test_phone;
 mod themes;
@@ -63,6 +66,7 @@ mod update;
 mod usage;
 mod window_events;
 mod window_fit;
+mod windows;
 
 #[cfg(target_os = "macos")]
 #[doc(hidden)]

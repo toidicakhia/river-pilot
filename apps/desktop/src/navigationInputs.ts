@@ -29,12 +29,15 @@ export function attachNavigationInputs(
     if (take(event)) event.stopPropagation();
   };
   // A side button goes on its release. Its default would step the web view's own history, which
-  // holds nothing but a preview page's.
+  // holds nothing but a preview page's. A release with no press before it is no click: mouse
+  // software that sends the press as a swipe (`swipeNavigation.ts`) may let the release through.
+  const pressed = new Set<number>();
   const mouse = (event: MouseEvent) => {
     const direction = MOUSE_BUTTONS[event.button];
     if (!direction) return;
     event.preventDefault();
-    if (event.type === 'mouseup') go(direction);
+    if (event.type === 'mousedown') pressed.add(event.button);
+    if (event.type === 'mouseup' && pressed.delete(event.button)) go(direction);
   };
   const presses = ['mousedown', 'mouseup', 'auxclick'] as const;
   window.addEventListener('keydown', first, true);

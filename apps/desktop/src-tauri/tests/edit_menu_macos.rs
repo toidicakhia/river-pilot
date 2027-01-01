@@ -128,12 +128,22 @@ mod macos {
             undo.update(None).unwrap();
         };
         focus(&main);
-        undo.update(Some(true)).unwrap();
+        undo.update(Some(("main", true))).unwrap();
         assert!(edit.get("undo-placement").is_some());
+        // Another app window has moves of its own to undo, and only its own.
+        let second = window();
+        undo.follow("window-2", Retained::as_ptr(&second).cast());
+        focus(&second);
+        assert!(edit.get("undo-placement").is_none());
+        undo.update(Some(("window-2", true))).unwrap();
+        assert!(edit.get("undo-placement").is_some());
+        undo.forget("window-2");
+        focus(&second);
+        assert!(edit.get("undo-placement").is_none());
         focus(&child);
         assert!(edit.get("undo-placement").is_none());
         // A delayed update from the main document cannot steal the key back.
-        undo.update(Some(true)).unwrap();
+        undo.update(Some(("main", true))).unwrap();
         assert!(edit.get("undo-placement").is_none());
         assert!(child.makeFirstResponder(Some(&page)));
         let html = NSString::from_str(
@@ -173,7 +183,7 @@ mod macos {
         assert!(edit.get("undo-placement").is_some());
         undo.dispatch().unwrap();
         moves.try_recv().unwrap();
-        undo.update(Some(false)).unwrap();
+        undo.update(Some(("main", false))).unwrap();
         assert!(edit.get("undo-placement").is_none());
         KEY.set(None);
     }

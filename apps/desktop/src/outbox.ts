@@ -901,6 +901,31 @@ export function trackUpload(threadId: string, upload: Promise<void>) {
 export const uploadsSettled = (threadId: string) =>
   Promise.allSettled([...(uploads.get(threadId) ?? [])]);
 
+/**
+ * Resolves once every message and answer sent from this window is in the
+ * outbox, or back in its composer, and every file attached has landed.
+ */
+export async function sendsSettled(): Promise<void> {
+  for (;;) {
+    const running = [
+      ...submitting.values(),
+      ...followUps.values(),
+      ...[...uploads.values()].flatMap((files) => [...files]),
+    ];
+    if (running.length) await Promise.allSettled(running);
+    else if (!local.size && !savingAnswers.size) return;
+    else
+      await new Promise<void>((resolve) => {
+        const stop = subscribe(() => {
+          stop();
+          resolve();
+        });
+      });
+    // Whoever waited on the same work goes first, and takes it off these lists.
+    await new Promise((resolve) => setTimeout(resolve));
+  }
+}
+
 /** Whether a file is still uploading into `threadId`'s composer. */
 export const uploading = (threadId: string) => uploads.has(threadId);
 

@@ -6,6 +6,7 @@ public struct PlacementEdit: Equatable, Sendable {
     public let from: Placement
     public let to: Placement
     let reversible: Bool
+    let asksConfirmation: Bool
     let generation: Int
     let children: Set<ThreadKey>
     let questions: Set<String>
@@ -23,7 +24,7 @@ public struct PlacementEdit: Equatable, Sendable {
     }
 
     public var confirmation: String? {
-        guard to != .active, !reversible else { return nil }
+        guard asksConfirmation else { return nil }
         let retiring = to == .retired
         let title = self.title.isEmpty ? "Untitled" : self.title
         var lines = [retiring
@@ -145,9 +146,11 @@ extension ThreadStore {
             let unknown = descendants.contains { live[$0] == nil }
             let persistent = descendants.contains { rows[$0]?.persistent != nil }
             let capabilities = host(key.host)?.snapshot?.capabilities
+            let undoCapable = capabilities?.placementUndo == true
             func edit(_ to: Placement) -> PlacementEdit {
                 PlacementEdit(key: key, title: row.title, from: row.placement, to: to,
-                              reversible: to != .active && capabilities?.placementUndo == true,
+                              reversible: to == .backlog && undoCapable,
+                              asksConfirmation: to != .active && !undoCapable,
                               generation: generation, children: descendants, questions: questions[key] ?? [], status: row.status,
                               persistent: row.persistent != nil, persistentChildren: persistent, unknownChildren: unknown)
             }
@@ -156,7 +159,8 @@ extension ThreadStore {
             if row.placement == .active { result[key] = [edit(.backlog)] }
             // The owner settles peer requests on retirement. Only work still
             // on this phone counts as unsent, not the owner's queue or callers.
-            guard !row.isRunning, !approvals.contains(key), !unknown, !descendants.contains(where: {
+            guard capabilities?.placementEdits == true,
+                  !row.isRunning, !approvals.contains(key), !unknown, !descendants.contains(where: {
                 rows[$0]?.delegation != "finished" || rows[$0]?.isRunning == true || rows[$0]?.status == .waiting
                     || questions[$0] != nil || approvals.contains($0)
             }), !descendants.union([key]).contains(where: {

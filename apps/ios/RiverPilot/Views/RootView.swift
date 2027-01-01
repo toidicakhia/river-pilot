@@ -92,7 +92,9 @@ struct RootView: View {
         // The Chief of Staff, or the thread last open, arriving after the window grew wide.
         .onChange(of: model.chief) { if twoPane, awaitsUnfold { unfold() } }
         .onChange(of: openThread) { _, key in
-            if let key { model.defaults.set(SplitLogic.encode(key), forKey: SplitLogic.lastThreadKey) }
+            if let key, Self.canRestoreOnUnfold(key, in: model.store.host(key.host)) {
+                model.defaults.set(SplitLogic.encode(key), forKey: SplitLogic.lastThreadKey)
+            }
         }
         .onChange(of: ShownPath(tab: model.selectedTab, routes: model.path(model.selectedTab))) { old, new in
             guard twoPane, old.tab == new.tab else { return }
@@ -204,6 +206,10 @@ struct RootView: View {
         }
     }
 
+    static func canRestoreOnUnfold(_ key: ThreadKey, in host: HostState?) -> Bool {
+        host?.thread(key.thread).map { $0.placement != .retired } == true
+    }
+
     /// The window grew wide with nothing open on Threads: the thread last
     /// open shows beside the list, else the Chief of Staff, else the empty
     /// pane until one of them arrives.
@@ -212,7 +218,7 @@ struct RootView: View {
         let store = model.store
         let target = SplitLogic.unfoldTarget(
             lastActive: SplitLogic.decode(model.defaults.string(forKey: SplitLogic.lastThreadKey)), chief: model.chief
-        ) { store.host($0.host)?.thread($0.thread) != nil }
+        ) { Self.canRestoreOnUnfold($0, in: store.host($0.host)) }
         awaitsUnfold = target == nil
         if let target { model.paths[.threads] = [.thread(target)] }
     }

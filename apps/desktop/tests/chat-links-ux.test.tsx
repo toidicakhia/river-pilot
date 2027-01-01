@@ -655,6 +655,7 @@ it('searches the peer writer checkout when CommandPalette opens with fileThread 
           split={false}
           needs={0}
           select={vi.fn()}
+          openInWindow={vi.fn()}
           openSettings={vi.fn()}
           refreshThread={vi.fn()}
           refreshAll={vi.fn()}

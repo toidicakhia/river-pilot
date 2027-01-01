@@ -98,12 +98,24 @@ if [ -n "\$installed" ]; then
 elif [ "\$dev_daemon" != 1 ]; then
   echo "river-pilot: no installed River Pilot (\$agent); running this build's own daemon" >&2
 fi
-project=\$(cd "\${1:-.}" && pwd)
+if [ "\${1:-}" = --new-window ]; then
+  shift
+  if [ -d "\${1:-}" ]; then
+    project=\$(cd "\$1" && pwd)
+    shift
+    set -- --new-window "\$project" "\$@"
+  else
+    set -- --new-window "\$@"
+  fi
+else
+  project=\$(cd "\${1:-.}" && pwd)
+  set -- "\$project"
+fi
 umask 077
 log_dir="\${XDG_STATE_HOME:-\$HOME/.local/state}/river-pilot"
 mkdir -p "\$log_dir"
 date -u >> "\$log_dir/launch.log"
-(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 "\$dev_bin" "\$project" >> "\$log_dir/launch.log" 2>&1 &)
+(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 "\$dev_bin" "\$@" >> "\$log_dir/launch.log" 2>&1 &)
 echo "River Pilot startup log: \$log_dir/launch.log"
 `;
 }
@@ -187,14 +199,26 @@ if [ -n "\$installed" ]; then
 elif [ "\$dev_daemon" != 1 ]; then
   echo "river-pilot: no installed daemon (\$daemon_bin); running this build's own daemon" >&2
 fi
-project=\$(cd "\${1:-.}" && pwd)
+if [ "\${1:-}" = --new-window ]; then
+  shift
+  if [ -d "\${1:-}" ]; then
+    project=\$(cd "\$1" && pwd)
+    shift
+    set -- --new-window "\$project" "\$@"
+  else
+    set -- --new-window "\$@"
+  fi
+else
+  project=\$(cd "\${1:-.}" && pwd)
+  set -- "\$project"
+fi
 umask 077
 log_dir="\${XDG_STATE_HOME:-\$HOME/.local/state}/river-pilot"
 mkdir -p "\$log_dir"
 date -u >> "\$log_dir/launch.log"
 detach=
 if command -v setsid >/dev/null 2>&1; then detach=setsid; fi
-(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 \$detach "\$dev_bin" "\$project" >> "\$log_dir/launch.log" 2>&1 &)
+(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 \$detach "\$dev_bin" "\$@" >> "\$log_dir/launch.log" 2>&1 &)
 echo "River Pilot startup log: \$log_dir/launch.log"
 `;
 }

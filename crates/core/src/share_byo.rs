@@ -45,7 +45,7 @@ fn default_auth_scheme() -> String {
 pub(crate) fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
-fn scrub_reqwest(err: reqwest::Error) -> String {
+pub(crate) fn scrub_reqwest(err: reqwest::Error) -> String {
     if err.is_timeout() {
         return "request timed out".into();
     }
@@ -58,15 +58,20 @@ fn redact_err(err: &anyhow::Error, needles: &[&str]) -> String {
     }
     msg
 }
-/// Rejects provider IDs reserved by built-in share providers (e.g. `github-gist`).
-pub(crate) fn ensure_not_reserved(id: &str) -> Result<()> {
+/// Rejects provider IDs permanently reserved by non-preset built-ins (`github-gist`, extension modules).
+pub(crate) fn ensure_not_hard_reserved(id: &str) -> Result<()> {
     let builtin = crate::modules::share_providers();
-    let taken = id == crate::share_github::GIST_PROVIDER_ID
-        || builtin.iter().any(|p| p.id() == id)
-        || crate::provider::presets()
-            .iter()
-            .filter_map(crate::provider::Preset::public_share_provider_id)
-            .any(|p| p == id);
+    let taken = id == crate::share_github::GIST_PROVIDER_ID || builtin.iter().any(|p| p.id() == id);
+    ensure!(!taken, "Provider id {id:?} is reserved");
+    Ok(())
+}
+/// Rejects provider IDs reserved by any built-in or preset share provider when creating new BYO entries.
+pub(crate) fn ensure_not_reserved(id: &str) -> Result<()> {
+    ensure_not_hard_reserved(id)?;
+    let taken = crate::provider::presets()
+        .iter()
+        .filter_map(crate::provider::Preset::public_share_provider_id)
+        .any(|p| p == id);
     ensure!(!taken, "Provider id {id:?} is reserved");
     Ok(())
 }
@@ -334,7 +339,7 @@ impl ShareProvidersFile {
                         out.failed = true;
                     }
                 }
-                ProviderEntry::Http(cfg) if ensure_not_reserved(&cfg.id).is_err() => {
+                ProviderEntry::Http(cfg) if ensure_not_hard_reserved(&cfg.id).is_err() => {
                     tracing::warn!(id = %cfg.id, "skipping BYO provider colliding with built-in");
                 }
                 ProviderEntry::Http(cfg) => {
@@ -446,12 +451,15 @@ fn save_provider_inner(
 ) -> Result<HttpProviderConfig> {
     config.validate_and_normalize()?;
     let id = config.id.clone();
-    ensure_not_reserved(&id)?;
+    ensure_not_hard_reserved(&id)?;
     let _lock = SAVE_LOCK.lock();
     let path = ShareProvidersFile::path_beside(config_path);
     let acct = secret_account(config_path, &id);
     let mut file = ShareProvidersFile::load_from(&path)?;
     let pos = file.http_pos(&id)?;
+    if create_only || pos.is_none() {
+        ensure_not_reserved(&id)?;
+    }
     ensure!(
         !(create_only && pos.is_some()),
         "Share provider {id:?} already exists; choose a new ID or edit the existing destination"
@@ -673,7 +681,7 @@ fn revoked_json_flag(raw: &[u8]) -> Option<bool> {
         .and_then(|val| val.as_object()?.get("revoked")?.as_bool())
 }
 
-async fn read_response_body(resp: Response) -> Result<Vec<u8>> {
+pub(crate) async fn read_response_body(resp: Response) -> Result<Vec<u8>> {
     read_capped(resp, MAX_RESPONSE_BYTES)
         .await
         .map_err(|err| match err {
@@ -704,7 +712,7 @@ impl HttpByoShareProvider {
         secrets: Arc<dyn Secrets>,
     ) -> Result<Self> {
         config.validate_and_normalize()?;
-        ensure_not_reserved(&config.id)?;
+        ensure_not_hard_reserved(&config.id)?;
         // Security rule: never follow redirects so auth headers cannot leak cross-origin.
         let client = rustls_provider::http_client()
             .redirect(reqwest::redirect::Policy::none())
@@ -1237,7 +1245,7 @@ fn resolve_test(
     match (req.id, req.config, req.secret.map(Zeroizing::new)) {
         (Some(id), None, None) => {
             let norm = normalize_id(&id)?;
-            ensure_not_reserved(&norm)?;
+            ensure_not_hard_reserved(&norm)?;
             let cfg = load()?
                 .find_http(&norm)
                 .cloned()
@@ -1248,10 +1256,14 @@ fn resolve_test(
         (None, Some(input), secret) => {
             let mut cfg = input.into_config();
             cfg.validate_and_normalize()?;
-            ensure_not_reserved(&cfg.id)?;
+            ensure_not_hard_reserved(&cfg.id)?;
+            let existing = load()?;
+            if existing.find_http(&cfg.id).is_none() {
+                ensure_not_reserved(&cfg.id)?;
+            }
             let tok = match secret {
                 Some(s) => non_empty(Some(&s)).map(|t| Zeroizing::new(t.to_owned())),
-                None if load()?
+                None if existing
                     .find_http(&cfg.id)
                     .is_some_and(|e| canonical_dest(e).is_ok_and(|d| d == cfg.url)) =>
                 {

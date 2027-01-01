@@ -949,6 +949,7 @@ impl Store {
                     .as_ref()
                     .and_then(|q| q.questions.first())
                     .map(|q| q.question.clone())
+                    .or_else(|| crate::artifact_shares::public_link_request(&item.text))
                     .unwrap_or(item.text);
                 needs.push(NeedsHuman {
                     id: format!("item:{}:{}", item.thread_id, item.id),

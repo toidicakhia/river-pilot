@@ -71,6 +71,7 @@ impl Pinch {
 /// there keeps it from WebKit.
 pub fn forward(window: &tauri::WebviewWindow) -> Result<()> {
     let app = window.app_handle().clone();
+    let label = window.label().to_owned();
     window
         .with_webview(move |webview| {
             webview.inner().connect_event(move |view, event| {
@@ -91,7 +92,7 @@ pub fn forward(window: &tauri::WebviewWindow) -> Result<()> {
                         y,
                         f64::from(view.allocated_width()),
                     )
-                    && let Err(error) = app.emit(EVENT, pinch)
+                    && let Err(error) = app.emit_to(&label, EVENT, pinch)
                 {
                     error!(%error, "forwarding a touchpad pinch to the page");
                 }

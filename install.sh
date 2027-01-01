@@ -746,12 +746,24 @@ install_river_pilot() {
 #!/bin/sh
 set -eu
 case "\${1:-}" in daemon|move) exec "$app/Contents/MacOS/river-pilot" "\$@";; esac
-project=\$(cd "\${1:-.}" && pwd)
+if [ "\${1:-}" = --new-window ]; then
+  shift
+  if [ -d "\${1:-}" ]; then
+    project=\$(cd "\$1" && pwd)
+    shift
+    set -- --new-window "\$project" "\$@"
+  else
+    set -- --new-window "\$@"
+  fi
+else
+  project=\$(cd "\${1:-.}" && pwd)
+  set -- "\$project"
+fi
 umask 077
 log_dir="\${XDG_STATE_HOME:-\$HOME/.local/state}/river-pilot"
 mkdir -p "\$log_dir"
 date -u >> "\$log_dir/launch.log"
-(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 "$app/Contents/MacOS/river-pilot" "\$project" >> "\$log_dir/launch.log" 2>&1 &)
+(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 "$app/Contents/MacOS/river-pilot" "\$@" >> "\$log_dir/launch.log" 2>&1 &)
 echo "River Pilot startup log: \$log_dir/launch.log"
 EOF
   chmod +x "$launcher"

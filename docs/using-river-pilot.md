@@ -535,6 +535,33 @@ off by default) also indexes what tools printed and adds a Tool output chip
 (`in:output`). The index lives in the thread database and fills in the
 background for existing history; the pane shows its progress meanwhile.
 
+## Several windows
+
+Open River Pilot in as many windows as you like, such as one on each monitor.
+Each window has its own thread, split, search, sidebar widths and Back and
+Forward. They share everything else: the threads of every linked computer,
+replies as they stream, Needs you, drafts, and settings.
+
+- **A new window:** press `Ctrl+Shift+N` (`⌘⇧N` on a Mac), choose
+  **File → New Window**, run **New window** in the command palette, or run
+  `river-pilot --new-window`.
+- **A thread in a new window:** right-click it and choose **Open in new
+  window**, middle-click it, or `Ctrl`-click it (`⌘`-click on a Mac). In the
+  command palette or the sidebar's search, press `Shift+Enter`.
+
+A new window opens on a monitor that has no River Pilot window yet, or else
+beside the one you opened it from. Closing one window leaves the others open.
+Closing the last one keeps River Pilot running, as before. The windows open when
+you quit come back at the next launch, each on its thread, at its size and
+where it was; one whose monitor is gone opens on the primary monitor.
+
+On Wayland only the compositor can place a window, so windows come back at
+their size on the monitor the compositor picks. To have them come back where
+they were, start River Pilot under XWayland with `GDK_BACKEND=x11`.
+
+A thread has one set of workspace tabs. Shown in two windows, it can be on a
+different tab in each, and keeps the tabs of the window that changed them last.
+
 ## Split view
 
 Drag a thread in the sidebar onto the middle of another thread's row to open

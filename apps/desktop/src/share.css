@@ -424,6 +424,86 @@ button.share-live-pill:hover {
   overflow-wrap: anywhere;
 }
 
+/* Public snapshots: offered, confirmed and followed apart from other links. */
+.share-public {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.share-public-apart {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.share-public > p {
+  margin: 0;
+}
+.share-public > button {
+  align-self: flex-start;
+}
+.share-public-file {
+  overflow-wrap: anywhere;
+}
+.share-public-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0 0 0 14px;
+  color: var(--text);
+  font-size: 12px;
+  text-wrap: pretty;
+}
+/* However short the window, what Return does stays in sight. */
+.approval-card:has(.share-public-facts) .approval-actions {
+  position: sticky;
+  bottom: -12px;
+  margin: -4px -6px -12px;
+  padding: 8px 6px 12px;
+  background: var(--panel);
+}
+.share-public-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.share-public-actions .approval-key {
+  margin-left: 6px;
+}
+/* Return does this only while it has the focus. No publish button moves under the pointer. */
+.share-public-actions button:not(:focus) .approval-key {
+  display: none;
+}
+.approval-card:has(.share-public-facts) button:not(:focus) .approval-key {
+  visibility: hidden;
+}
+.share-public-status {
+  display: grid;
+  grid-template-columns: 13px 1fr;
+  align-items: center;
+  gap: 2px 8px;
+}
+.share-public-status p {
+  grid-column: 2;
+  text-wrap: pretty;
+}
+.share-public-status .share-live-dot {
+  justify-self: center;
+}
+.share-live-dot[data-tone='review'] {
+  background: var(--warning);
+}
+.share-live-dot[data-tone='unknown'] {
+  background: var(--muted);
+}
+.share-other-ways {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 11px;
+  text-decoration: underline;
+}
+
 /* Settings → Sharing → Active Shares */
 .active-shares-section {
   display: flex;

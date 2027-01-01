@@ -67,6 +67,7 @@
       "command": [
         "new_thread",
         "new_thread_dialog",
+        "new_window",
         "new_debug_thread",
         "command_palette",
         "open_search",

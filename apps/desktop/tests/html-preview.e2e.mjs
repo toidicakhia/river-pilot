@@ -745,9 +745,13 @@ describe('HTML file preview', () => {
     // 2. So does a mouse's side button, which the web view offers the page as wry sends it.
     await openAndPushHashes();
     await browser.execute((selector) => {
-      const release = new MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true });
-      document.querySelector(selector).dispatchEvent(release);
-      if (!release.defaultPrevented) window.history.back();
+      const send = (type) => {
+        const event = new MouseEvent(type, { button: 3, bubbles: true, cancelable: true });
+        document.querySelector(selector).dispatchEvent(event);
+        return event;
+      };
+      send('mousedown');
+      if (!send('mouseup').defaultPrevented) window.history.back();
     }, FRAME);
     await frame().waitForExist({ reverse: true });
 

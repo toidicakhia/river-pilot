@@ -1578,6 +1578,7 @@ describe('Action-bar and Settings integration', () => {
       expect(fileActions.querySelector('[data-live-share="true"]')?.textContent).toBe('Live');
       // File share_list includes `cwd` and omits `threadId` filter so cross-thread/agent shares match.
       expect(mocks.workflow).toHaveBeenCalledWith('thread-1', 'share_list', {
+        publicSnapshots: true,
         targetKind: 'file',
         targetRef: 'docs/spec.md',
         cwd: '/workspace/demo',
@@ -1647,6 +1648,7 @@ describe('Action-bar and Settings integration', () => {
 
       expect(localInRemoteActions.querySelector('button[aria-label="Share"]')).not.toBeNull();
       expect(mocks.workflow).toHaveBeenCalledWith('', 'share_list', {
+        publicSnapshots: true,
         targetKind: 'file',
         targetRef: 'local.md',
         cwd: '/workspace/demo',
@@ -2036,6 +2038,7 @@ describe('Remote personal-peer artifact sharing', () => {
 
     expect(mocks.workflow).toHaveBeenCalledWith('thread-remote', 'share_list', {
       host: 'host-remote',
+      publicSnapshots: true,
       targetKind: 'file',
       targetRef: '/remote/ws/docs/plan.md',
     });
@@ -2210,6 +2213,7 @@ describe('Remote personal-peer artifact sharing', () => {
     });
     expect(mocks.workflow).toHaveBeenCalledWith('thread-remote', 'share_providers', {
       host: 'host-remote',
+      publicSnapshots: true,
     });
     expect(buttonByText(dialog, 'Create link')).toBeDefined();
 

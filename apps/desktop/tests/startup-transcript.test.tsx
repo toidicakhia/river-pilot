@@ -346,6 +346,32 @@ it('never mounts welcome in a selected thread with unfinished setup', async () =
   );
 });
 
+it('opens the folder a launch named when told to, not from what every window reads', async () => {
+  const pending = startup();
+  // The daemon keeps the last launch for whichever window reads next.
+  const answer = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) =>
+    command === 'snapshot'
+      ? (answer(command, args) as Promise<object>).then((read) => ({
+          ...read,
+          launchThreads: ['other'],
+        }))
+      : answer(command, args),
+  );
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const shown = () =>
+    container.querySelector('.thread-row[data-thread="other"] [aria-current="page"]');
+  expect(native.invoke).toHaveBeenCalledWith('frontend_loaded');
+  expect(shown()).toBeNull();
+  await act(async () =>
+    native.listeners.get('river-pilot-open-project')!({
+      payload: { project: { root: '/tmp/project', name: 'project' }, threads: ['other'] },
+    }),
+  );
+  expect(shown()).not.toBeNull();
+});
+
 it('offers starters in a thread with no messages until its first one arrives', async () => {
   const pending = startup();
   await act(async () => root.render(<App />));
@@ -684,12 +710,12 @@ it('opens the new thread dialog when the host refuses the project a started thre
   expect(box.value).toBe('Run the rig');
 });
 
-function pressNewThread(shift = false) {
+function pressNewThread(withOptions = false) {
   const press = new KeyboardEvent('keydown', {
-    key: shift ? 'N' : 'n',
+    key: 'n',
     code: 'KeyN',
     metaKey: true,
-    shiftKey: shift,
+    altKey: withOptions,
     bubbles: true,
     cancelable: true,
   });

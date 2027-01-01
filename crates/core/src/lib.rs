@@ -391,6 +391,9 @@ mod share_image_files_tests;
 pub(crate) mod share_paths;
 #[cfg(test)]
 mod share_paths_tests;
+pub mod share_public;
+#[cfg(test)]
+mod share_public_tests;
 pub mod sharing;
 #[cfg(all(test, unix))]
 mod sharing_tests;

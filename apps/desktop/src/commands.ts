@@ -55,6 +55,7 @@ const split = (context: CommandContext) => context.split;
 const ACTIONS: Record<KeyAction, Entry | { omit: string }> = {
   new_thread: { group: 'Thread' },
   new_thread_dialog: { group: 'Thread' },
+  new_window: { group: 'App' },
   new_debug_thread: { group: 'Thread' },
   command_palette: { omit: 'It is the palette.' },
   open_search: { group: 'Go' },

@@ -40,7 +40,6 @@ struct ThreadView: View {
     /// The reply that was newest when the user last read the conversation's foot.
     @State private var replySeen: String?
     @State private var nowMinute = Date()
-    @Environment(\.dismiss) private var dismiss
     /// Shown beside the list on a wide screen: there is nothing to go back to.
     @Environment(\.inSplitDetail) private var inSplitDetail
     @Environment(\.isTabActive) private var isTabActive
@@ -800,12 +799,12 @@ struct ThreadView: View {
             .equatable()
     }
 
-    /// Moves the thread. A retired thread has no conversation left to show, so this leaves it.
+    /// Moves the thread. A retired thread leaves both single-pane and two-pane detail views.
     private func place(_ edit: PlacementEdit) {
         Task {
             do {
                 try await store.applyPlacement(edit)
-                if edit.to == .retired { dismiss() }
+                if edit.to == .retired { model.closeThread(key) }
             } catch {
                 actions.failure = PlacementEdit.failure(error)
             }

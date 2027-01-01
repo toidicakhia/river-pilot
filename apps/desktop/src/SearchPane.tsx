@@ -15,6 +15,7 @@ import { hostLabel } from './hosts';
 import { imeKey } from './keys';
 import { threadSegments, threadTree, type ThreadBranch } from './threadTree';
 import type { Thread, Warp } from './types';
+import { newWindowClicks } from './threadMenu';
 
 export interface SearchHit {
   itemId: string;
@@ -177,6 +178,8 @@ function flatten(branch: ThreadBranch): Thread[] {
  * thread found by search can be retired, restored, renamed, and so on.
  */
 export interface ThreadRowControls {
+  /** Opens the thread in a window of its own. */
+  openInWindow(threadId: string): void;
   /** Opens the thread's context menu at a point on `row`. */
   menu(threadId: string, x: number, y: number, row?: Element): void;
   /** The thread whose move waits on a confirmation pointing at its row. */
@@ -205,6 +208,7 @@ function ThreadRow({
   return (
     <div
       className="search-thread-row"
+      {...newWindowClicks(() => controls.openInWindow(thread.id))}
       data-thread={thread.id}
       data-confirming={controls.confirming === thread.id || undefined}
       onContextMenu={(event) => {
@@ -499,7 +503,8 @@ export function SearchPane({
       list.current?.querySelector(`[data-row="${next}"]`)?.scrollIntoView({ block: 'nearest' });
     } else if (event.key === 'Enter' && rows[current]) {
       event.preventDefault();
-      open(current);
+      if (event.shiftKey) controls.openInWindow(rows[current].threadId);
+      else open(current);
     }
   }
   useImperativeHandle(ref, () => ({ key }));
@@ -724,6 +729,7 @@ export function SearchPane({
                       key={hit.itemId}
                       data-row={index}
                       className="search-hit"
+                      {...newWindowClicks(() => controls.openInWindow(group.threadId))}
                       data-active={index === current || undefined}
                       aria-current={opened === `${group.threadId}/${hit.itemId}` || undefined}
                       onClick={() => {

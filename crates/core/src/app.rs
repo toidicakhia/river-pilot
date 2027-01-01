@@ -1130,7 +1130,7 @@ pub fn append_startup_error(startup_error: &mut Option<String>, message: &str) {
 
 /// How to run the app's binary, as `river-pilot --help` prints it.
 pub const USAGE: &str = "\
-usage: river-pilot [<folder or file> | <river-pilot:// link>]
+usage: river-pilot [--new-window] [<folder or file> | <river-pilot:// link>]
        river-pilot daemon <command> ...
        river-pilot cli <command> ...
        river-pilot --help
@@ -1138,6 +1138,9 @@ usage: river-pilot [<folder or file> | <river-pilot:// link>]
 With no arguments, opens River Pilot's window. With a folder or file, opens the
 window on the project that holds it; with a river-pilot:// link, at the place it
 names. A window already running takes the folder or link instead.
+
+  --new-window   opens another window of the River Pilot already running, and
+                 the folder or link in it
 
   daemon   runs or controls this machine's daemon (`river-pilot daemon status`)
   cli      the daemon's command line, as `river-pilot daemon cli` (`river-pilot cli --help`)
@@ -1151,6 +1154,8 @@ pub enum Launch {
     Window {
         project: Option<PathBuf>,
         link: Option<String>,
+        /// In a window of its own, where River Pilot already runs.
+        new_window: bool,
     },
     /// The usage (`USAGE`).
     Help,
@@ -1173,6 +1178,7 @@ pub fn launch(args: &[String], cwd: Option<&Path>) -> Launch {
     }
     let mut project = None;
     let mut link = None;
+    let mut new_window = false;
     for (index, arg) in args.iter().enumerate() {
         match arg.as_str() {
             "-h" | "--help" => return Launch::Help,
@@ -1180,6 +1186,7 @@ pub fn launch(args: &[String], cwd: Option<&Path>) -> Launch {
             "--river-pilot-launch-check" => continue,
             // The process serial number an older macOS hands an app Finder opens.
             arg if arg.starts_with("-psn_") => continue,
+            "--new-window" => new_window = true,
             arg if arg.starts_with('-') => {
                 return Launch::Refused(format!("unknown option {arg:?}"));
             }
@@ -1201,7 +1208,11 @@ pub fn launch(args: &[String], cwd: Option<&Path>) -> Launch {
             }
         }
     }
-    Launch::Window { project, link }
+    Launch::Window {
+        project,
+        link,
+        new_window,
+    }
 }
 
 /// The project a window launch names: its last argument that is neither a

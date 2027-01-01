@@ -237,4 +237,53 @@ struct SplitLayoutTests {
         fold.listWidth = 420
         #expect(notifications == 1)
     }
+
+    @Test func closingARetiredThreadClearsSingleAndTwoPaneStacksAndLastThread() throws {
+        let suite = "SplitLayoutTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(), pairings: InMemoryDirectPairingStore(),
+            transportKeys: InMemoryTransportKeyStore(), removals: InMemoryPendingRemovalStore(),
+            defaults: defaults)
+        let target = ThreadKey(host: "h", thread: "retired")
+        let other = ThreadKey(host: "h", thread: "other")
+
+        // Single-pane pushed route and two-pane detail root both live at paths[tab] = [.thread(target)].
+        model.paths[.threads] = [.thread(target)]
+        defaults.set(SplitLogic.encode(target), forKey: SplitLogic.lastThreadKey)
+        model.closeThread(target)
+        #expect(model.path(.threads).isEmpty)
+        #expect(defaults.string(forKey: SplitLogic.lastThreadKey) == nil)
+
+        // Nested navigation pops back to the preceding route rather than clearing the whole stack.
+        model.paths[.threads] = [.thread(other), .thread(target)]
+        model.paths[.search] = [.thread(other)]
+        defaults.set(SplitLogic.encode(other), forKey: SplitLogic.lastThreadKey)
+        model.closeThread(target)
+        #expect(model.path(.threads) == [.thread(other)])
+        #expect(model.path(.search) == [.thread(other)])
+        #expect(defaults.string(forKey: SplitLogic.lastThreadKey) == SplitLogic.encode(other))
+
+        // Newer navigation pushed above the retiring thread before the host replies is preserved.
+        model.paths[.threads] = [.thread(target), .thread(other)]
+        model.closeThread(target)
+        #expect(model.path(.threads) == [.thread(other)])
+    }
+
+    @Test func unfoldSkipsRetiredThreadsAndRetiredTitles() {
+        var snapshot = Snapshot(threads: [
+            RiverPilotThread(id: "live", title: "Live", placement: .active),
+            RiverPilotThread(id: "later", title: "Later", placement: .backlog),
+            RiverPilotThread(id: "gone", title: "Gone", placement: .retired),
+        ])
+        snapshot.retiredTitles = ["archived": "Archived"]
+        let host = HostState(id: "h", name: "Studio Mac", online: true, lastSeen: Date(), snapshot: snapshot)
+        #expect(RootView.canRestoreOnUnfold(ThreadKey(host: "h", thread: "live"), in: host))
+        #expect(RootView.canRestoreOnUnfold(ThreadKey(host: "h", thread: "later"), in: host))
+        #expect(!RootView.canRestoreOnUnfold(ThreadKey(host: "h", thread: "gone"), in: host))
+        #expect(!RootView.canRestoreOnUnfold(ThreadKey(host: "h", thread: "archived"), in: host))
+        #expect(!RootView.canRestoreOnUnfold(ThreadKey(host: "h", thread: "missing"), in: host))
+        #expect(!RootView.canRestoreOnUnfold(ThreadKey(host: "h", thread: "live"), in: nil))
+    }
 }

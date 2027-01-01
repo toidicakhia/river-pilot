@@ -4075,6 +4075,29 @@ impl Link {
             .send_normal(encode(&Line::Msg(DataMsg::Tail { after, generation })));
     }
 
+    /// As `tail_from`, for another reader of a stream others follow, which goes
+    /// on from where it is. `read` is where the rows it read end, before any it
+    /// has heard since. `false`, joining nothing, when the stream has gone past
+    /// `read`: the rows between may never have streamed while it listened.
+    /// Rows it reads `again`, listening, reach where the stream was, and it
+    /// hears any after that. A stream not started, or of another store, starts
+    /// at `after`.
+    pub fn join_tail(&self, after: Seq, read: Seq, generation: String, again: bool) -> bool {
+        let held = self
+            .tail
+            .lock()
+            .as_ref()
+            .filter(|held| held.generation == generation)
+            .map(|held| held.after);
+        match held {
+            Some(held) => again || held <= read,
+            None => {
+                self.tail_from(after, generation);
+                true
+            }
+        }
+    }
+
     fn is_shared_client(&self) -> bool {
         self.side
             .capabilities
@@ -4429,6 +4452,24 @@ mod tests {
                 broadcast: None,
             },
         )
+    }
+
+    #[test]
+    fn a_reader_joins_a_stream_only_where_it_has_every_row_before_it() {
+        let link = link();
+        let after = || link.tail.lock().as_ref().map(|held| held.after);
+        // Nobody follows it yet: it starts where this reader's rows end.
+        assert!(link.join_tail(Seq(150), Seq(150), "one".into(), false));
+        assert_eq!(after(), Some(Seq(150)));
+        // It read through 100 and has heard 151 since: 101 to 150 never came.
+        assert!(!link.join_tail(Seq(151), Seq(100), "one".into(), false));
+        // Rows read again reach the stream; neither they nor later ones move it.
+        assert!(link.join_tail(Seq(151), Seq(149), "one".into(), true));
+        assert!(link.join_tail(Seq(200), Seq(200), "one".into(), false));
+        assert_eq!(after(), Some(Seq(150)));
+        // Another store's rows start their own.
+        assert!(link.join_tail(Seq(7), Seq(7), "two".into(), false));
+        assert_eq!(after(), Some(Seq(7)));
     }
 
     /// A desktop whose system opener opens only PDFs.

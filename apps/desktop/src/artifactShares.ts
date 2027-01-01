@@ -91,6 +91,8 @@ export interface CreateArtifactShareInput {
   /** Paths the user was shown and lets the link name. */
   confirmedPaths?: string[];
   images?: ShareImageChoices;
+  /** From the preview the user confirmed; a public snapshot is refused without it. */
+  confirmationDigest?: string;
 }
 
 export interface SharePreviewInput {
@@ -104,6 +106,8 @@ export interface SharePreviewInput {
   title?: string;
   /** The link to update, which is not asked again about what it may already say. */
   shareId?: string;
+  /** The user's picks, for a digest of exactly what they would publish. */
+  images?: ShareImageChoices;
 }
 
 /** Whether a thread carries a private flag that disallows external artifact sharing. */
@@ -204,6 +208,18 @@ export function displayAudienceLabel(
   }
 }
 
+/** Whether `share` is a public snapshot, which has its own controls and never syncs. */
+export const isPublicSnapshot = (share: ArtifactShare): boolean =>
+  share.moderationState !== undefined;
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '')} GB`;
+}
+
 /** Deduplicated audiences accepted by `provider`; falls back to its default for older daemons. */
 export function providerAudiences(provider: ShareProviderInfo): ShareAudienceOption[] {
   const seen = new Set<ShareAudienceKind>();
@@ -269,7 +285,11 @@ const inFlightMutations = new Map<string, number>();
 const pendingLiveSyncCounts = new Map<string, number>();
 const mutationChains = new Map<string, Promise<void>>();
 
-const activeProviderHosts = new Map<string, { threadId?: string; count: number }>();
+/** `publicCount` of the `count` readers are Share windows, which also offer public snapshots. */
+const activeProviderHosts = new Map<
+  string,
+  { threadId?: string; count: number; publicCount: number }
+>();
 const activeTargetQueries = new Map<string, ActiveTargetRegistration>();
 const activeAllShareHosts = new Map<string, { host?: string; count: number }>();
 let activeShareKey: string | null = null;
@@ -872,11 +892,12 @@ export const testByoShareProvider = (
 export async function listShareProviders(
   threadId = '',
   host?: string,
+  publicSnapshots = true,
 ): Promise<ShareProviderInfo[]> {
   const response = await runWorkflow<{ providers?: ShareProviderInfo[] }>(
     threadId,
     'share_providers',
-    remoteHostPayload(host),
+    { ...remoteHostPayload(host), ...(publicSnapshots && { publicSnapshots }) },
   );
   return Array.isArray(response?.providers) ? response.providers : [];
 }
@@ -887,7 +908,10 @@ export async function listArtifactShares(
   input: ListArtifactSharesInput = {},
 ): Promise<ArtifactShare[]> {
   const remote = isRemoteShareHost(input.host);
-  const payload: Record<string, unknown> = { ...remoteHostPayload(input.host) };
+  const payload: Record<string, unknown> = {
+    ...remoteHostPayload(input.host),
+    publicSnapshots: true,
+  };
   if (input.threadId) payload.threadId = input.threadId;
   if (input.targetKind) payload.targetKind = input.targetKind;
   if (input.targetRef) {
@@ -925,7 +949,21 @@ export async function refreshShareProviders(
     bump();
   }
   try {
-    const providers = await listShareProviders(threadId, host);
+    // Whether public snapshots are on is asked of their service, so only for an open Share.
+    // The rest need not wait.
+    const asksPublic = (activeProviderHosts.get(key)?.publicCount ?? 0) > 0;
+    const others =
+      asksPublic && prev?.loaded ? undefined : listShareProviders(threadId, host, false);
+    const all = asksPublic || !others ? listShareProviders(threadId, host) : others;
+    if (others && others !== all) {
+      all.catch(() => {});
+      const known = await others;
+      if (known.length > 0 && providerFetchSeq.get(key) === seq) {
+        providersByHost.set(key, { providers: known, loaded: true, loading: true, error: '' });
+        bump();
+      }
+    }
+    const providers = await all;
     if (providerFetchSeq.get(key) === seq) {
       providersByHost.set(key, { providers, loaded: true, loading: false, error: '' });
       bump();
@@ -946,14 +984,44 @@ export async function refreshShareProviders(
   }
 }
 
-/** Refreshes cached shares for one artifact target. */
-export async function refreshTargetArtifactShares(options: {
+export interface ShareTarget {
   host?: string;
   threadId?: string;
   targetKind: ShareTargetKind;
   targetRef: string;
   cwd?: string;
-}): Promise<ArtifactShare[]> {
+}
+
+/** What lists the links of one artifact: a file's belong to no one thread. */
+const targetFilter = ({
+  host,
+  threadId,
+  targetKind,
+  targetRef,
+  cwd,
+}: ShareTarget): ListArtifactSharesInput =>
+  targetKind === 'file'
+    ? { ...remoteHostPayload(host), targetKind, targetRef, ...(cwd ? { cwd } : {}) }
+    : { ...remoteHostPayload(host), ...(threadId ? { threadId } : {}), targetKind, targetRef };
+
+/**
+ * The artifact's last public snapshot, if its service took it down or refused it. The
+ * list of its links leaves it out.
+ */
+export async function unavailablePublicShare(
+  target: ShareTarget,
+): Promise<ArtifactShare | undefined> {
+  const shares = await listArtifactShares(target.threadId, {
+    ...targetFilter(target),
+    includeRevoked: true,
+  });
+  const gone = shares.find((share) => share.moderationState === 'unavailable');
+  const latest = shares.find((share) => share.provider === gone?.provider);
+  return latest === gone ? gone : undefined;
+}
+
+/** Refreshes cached shares for one artifact target. */
+export async function refreshTargetArtifactShares(options: ShareTarget): Promise<ArtifactShare[]> {
   const { host, threadId, targetKind, targetRef, cwd } = options;
   const key = targetQueryKey(host, threadId, targetKind, targetRef, cwd);
   const seq = (queryFetchSeq.get(key) ?? 0) + 1;
@@ -965,11 +1033,7 @@ export async function refreshTargetArtifactShares(options: {
     bump();
   }
   try {
-    const filter: ListArtifactSharesInput =
-      targetKind === 'file'
-        ? { ...remoteHostPayload(host), targetKind, targetRef, ...(cwd ? { cwd } : {}) }
-        : { ...remoteHostPayload(host), ...(threadId ? { threadId } : {}), targetKind, targetRef };
-    const shares = await listArtifactShares(threadId ?? '', filter);
+    const shares = await listArtifactShares(threadId ?? '', targetFilter(options));
     if (queryFetchSeq.get(key) === seq) {
       inFlightQueryKeys.delete(key);
       applyShareList(key, shares);
@@ -1048,7 +1112,7 @@ export const previewArtifactShare = (input: SharePreviewInput): Promise<SharePre
     provider: input.provider,
     ...(input.title ? { title: input.title } : {}),
     ...(input.shareId ? { shareId: input.shareId } : {}),
-    images: true,
+    images: input.images ?? true,
   });
 
 /**
@@ -1081,6 +1145,7 @@ export async function createArtifactShare(
   if (rest.audienceEmails?.length) payload.audienceEmails = rest.audienceEmails;
   if (rest.confirmedPaths?.length) payload.confirmedPaths = rest.confirmedPaths;
   if (rest.images) payload.images = rest.images;
+  if (rest.confirmationDigest) payload.confirmationDigest = rest.confirmationDigest;
   const response = await runWorkflow<{ share: ArtifactShare }>(
     threadId ?? '',
     'share_create',
@@ -1252,6 +1317,24 @@ export function revokeArtifactShare(
   });
 }
 
+/** Asks the service how public snapshot `id` stands, and keeps the answer. */
+export async function refreshPublicShare(id: string, threadId = '', host?: string): Promise<void> {
+  const wasWithdrawn = watchWithdrawal(host, threadId);
+  const seq = mutationSeq.get(id);
+  const { share } = await runWorkflow<{ share: ArtifactShare }>(threadId, 'share_refresh', {
+    id,
+    ...remoteHostPayload(host),
+  });
+  // Revoked meanwhile, here or by its thread: the answer is from before.
+  if (wasWithdrawn(share.threadId) || mutationSeq.get(id) !== seq) return;
+  // Only the list of links compares the item with what was published.
+  const localChanged = sharesById.get(id)?.localChanged ?? false;
+  const known = { ...share, host: share.host || host || '', localChanged };
+  setConfirmedShareEntry(id, known);
+  setShareEntry(id, known);
+  bump();
+}
+
 /**
  * Permanently forgets local metadata rows for shares belonging to a removed provider.
  * Refreshes all active queries once the daemon confirms removal.
@@ -1283,6 +1366,7 @@ function matchesTarget(
 }
 
 function findActiveShareForTarget(
+  isWanted: (share: ArtifactShare) => boolean,
   key: string,
   targetKind: ShareTargetKind,
   targetRef: string,
@@ -1294,7 +1378,8 @@ function findActiveShareForTarget(
     const ids = queryShareIds.get(key) ?? [];
     for (const id of ids) {
       const candidate = sharesById.get(id);
-      if (candidate && !isTerminalShareState(candidate.state)) return candidate;
+      if (candidate && !isTerminalShareState(candidate.state) && isWanted(candidate))
+        return candidate;
     }
     return undefined;
   }
@@ -1304,7 +1389,10 @@ function findActiveShareForTarget(
     return undefined;
   }
   for (const candidate of sharesById.values()) {
-    if (matchesTarget(candidate, targetKind, targetRef, resolvedTargetRef, threadId, host)) {
+    if (
+      isWanted(candidate) &&
+      matchesTarget(candidate, targetKind, targetRef, resolvedTargetRef, threadId, host)
+    ) {
       return candidate;
     }
   }
@@ -1317,31 +1405,40 @@ export function useShareProviders(options: {
   threadId?: string;
   epoch?: number;
   enabled: boolean;
+  /** Also offers public snapshots, which asks their service. */
+  publicSnapshots?: boolean;
 }): {
   providers: readonly ShareProviderInfo[];
   loaded: boolean;
   loading: boolean;
   error: string;
 } {
-  const { host, threadId, epoch = 0, enabled } = options;
+  const { host, threadId, epoch = 0, enabled, publicSnapshots = false } = options;
   const key = remoteHostKey(host);
   const version = useSyncExternalStore(subscribeStore, getVersion, getVersion);
 
   useEffect(() => {
     if (!enabled) return;
+    const own = publicSnapshots ? 1 : 0;
     const current = activeProviderHosts.get(key);
     activeProviderHosts.set(key, {
       threadId: threadId ?? current?.threadId,
       count: (current?.count ?? 0) + 1,
+      publicCount: (current?.publicCount ?? 0) + own,
     });
     void refreshShareProviders(host, threadId ?? '').catch((error) => reportUnscoped(error));
     return () => {
       const entry = activeProviderHosts.get(key);
       if (!entry) return;
       if (entry.count <= 1) activeProviderHosts.delete(key);
-      else activeProviderHosts.set(key, { ...entry, count: entry.count - 1 });
+      else
+        activeProviderHosts.set(key, {
+          ...entry,
+          count: entry.count - 1,
+          publicCount: entry.publicCount - own,
+        });
     };
-  }, [enabled, epoch, host, key, threadId]);
+  }, [enabled, epoch, host, key, publicSnapshots, threadId]);
 
   return useMemo(() => {
     void version;
@@ -1367,6 +1464,8 @@ export function useArtifactShare(options: {
   enabled: boolean;
 }): {
   share: ArtifactShare | undefined;
+  /** The artifact's public snapshot, which it can have beside another link. */
+  publicShare: ArtifactShare | undefined;
   loaded: boolean;
   loading: boolean;
   error: string;
@@ -1416,17 +1515,21 @@ export function useArtifactShare(options: {
 
   return useMemo(() => {
     void version;
-    const share = findActiveShareForTarget(
-      key,
-      targetKind,
-      targetRef,
-      resolvedTargetRef,
-      threadId,
-      host,
-    );
+    const find = (isWanted: (share: ArtifactShare) => boolean) =>
+      findActiveShareForTarget(
+        isWanted,
+        key,
+        targetKind,
+        targetRef,
+        resolvedTargetRef,
+        threadId,
+        host,
+      );
+    const share = find((candidate) => !isPublicSnapshot(candidate));
     const meta = queryMeta.get(key);
     return {
       share,
+      publicShare: find(isPublicSnapshot),
       loaded: meta?.loaded ?? Boolean(share),
       loading: meta?.loading ?? false,
       error: meta?.error ?? '',

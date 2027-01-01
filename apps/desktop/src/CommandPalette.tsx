@@ -5,7 +5,7 @@ import { buildCommands, suggestedCommands } from './commands';
 import { highlight } from './FilePicker';
 import { fileHost } from './hosts';
 import { claimEscape, onBackdropClick, SharedClient, ThreadTitles, useEscape } from './hooks';
-import { imeKey } from './keys';
+import { chordLabel, imeKey } from './keys';
 import {
   SCOPES,
   buildSections,
@@ -29,6 +29,10 @@ import {
   type MachineFileRequest,
   type WorkspaceDocumentRequest,
 } from './workspace';
+import { asksForWindow } from './threadMenu';
+
+/** How the palette opens a thread in a window of its own. */
+const SHIFT_ENTER = chordLabel('shift+enter');
 
 const SCOPE_LABELS: Record<Scope, string> = {
   all: 'All',
@@ -101,6 +105,7 @@ export function CommandPalette({
   split,
   needs,
   select,
+  openInWindow,
   openSettings,
   refreshThread,
   refreshAll,
@@ -122,6 +127,8 @@ export function CommandPalette({
   /** How many things wait on the user. */
   needs: number;
   select(threadId: string): void;
+  /** Opens a thread in a window of its own. */
+  openInWindow(id: string): void;
   /** Opens Settings, on `target` when there is one. */
   openSettings(target?: SettingTarget): void;
   refreshThread(): void;
@@ -224,7 +231,7 @@ export function CommandPalette({
     const at = active ? order.indexOf(active) : -1;
     setChosen(order[(at + step + order.length) % order.length].key);
   };
-  const run = (row: Row) => {
+  const run = (row: Row, inWindow = false) => {
     if (!runnable(row)) return;
     // The palette closes, and gives the focus back, before the command moves it.
     flushSync(close);
@@ -233,7 +240,7 @@ export function CommandPalette({
       track({ event: 'palette_picked', kind: row.kind });
       // A command reports itself where it runs.
       if (row.kind === 'command') row.command.run();
-      else if (row.kind === 'thread') select(row.thread.id);
+      else if (row.kind === 'thread') (inWindow ? openInWindow : select)(row.thread.id);
       else if (row.kind === 'setting') openSettings(row.target);
       else if (searchThread) {
         if (searchThread.id !== thread?.id) {
@@ -289,7 +296,7 @@ export function CommandPalette({
             move(event.key === 'ArrowDown' ? 1 : -1);
           } else if (event.key === 'Enter') {
             event.preventDefault();
-            if (active) run(active);
+            if (active) run(active, event.shiftKey);
           } else if (event.key === 'Backspace' && !query && scope !== 'all') {
             event.preventDefault();
             setScope('all');
@@ -355,6 +362,11 @@ export function CommandPalette({
           <span>
             <kbd>↵</kbd>run
           </span>
+          {active?.kind === 'thread' && (
+            <span>
+              <kbd>{SHIFT_ENTER}</kbd>new window
+            </span>
+          )}
           <span>
             <kbd>Tab</kbd>
             {`show ${SCOPE_LABELS[narrower(scope, 1)].toLowerCase()}`}
@@ -379,7 +391,7 @@ function Group({
   offset: number;
   active: Row | undefined;
   choose(key: string): void;
-  run(row: Row): void;
+  run(row: Row, inWindow?: boolean): void;
 }) {
   const heading = `commands-group-${section.id}`;
   return (
@@ -402,7 +414,10 @@ function Group({
           onMouseMove={() => {
             if (runnable(row) && row !== active) choose(row.key);
           }}
-          onClick={() => run(row)}
+          onClick={(event) => run(row, asksForWindow(event))}
+          onAuxClick={(event) => {
+            if (row.kind === 'thread' && asksForWindow(event)) run(row, true);
+          }}
         >
           <RowBody row={row} />
         </div>

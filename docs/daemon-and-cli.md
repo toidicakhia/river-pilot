@@ -112,7 +112,7 @@ Before every machine ran a daemon, the Mac app kept its store in
 `~/Library/Application Support/ai.river.pilot`. The first daemon start
 copies it into `~/.local/share/river-pilot` and leaves the original in place. The
 window still keeps its own files in that folder (`compose`, `webview`,
-`webview-id`), so the folder itself is never removed.
+`webview-id`, `windows.json`), so the folder itself is never removed.
 
 The copied store has trees of files (`archive`, `attachments`, `captures`,
 `daily`, `exports`). To set aside the ones the daemon's copy holds byte for

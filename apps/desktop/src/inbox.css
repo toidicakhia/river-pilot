@@ -242,11 +242,16 @@
   padding: 0;
   border: 0;
 }
-.inbox-detail > :is(.question-card, .question-answered) {
+.inbox-detail > :is(.question-card, .question-answered, .approval-panel) {
   flex: none;
   width: 100%;
   max-width: none;
+  max-height: none;
   margin: 0;
+}
+/* Return is the list's here, and opens the thread. */
+.inbox-detail .approval-key {
+  display: none;
 }
 .inbox-approval {
   flex: none;

@@ -285,12 +285,24 @@ case "\${1:-}" in
     exec '${install_dir}/${executable_name}' "\$@"
     ;;
 esac
-project=\$(cd "\${1:-.}" && pwd)
+if [ "\${1:-}" = --new-window ]; then
+  shift
+  if [ -d "\${1:-}" ]; then
+    project=\$(cd "\$1" && pwd)
+    shift
+    set -- --new-window "\$project" "\$@"
+  else
+    set -- --new-window "\$@"
+  fi
+else
+  project=\$(cd "\${1:-.}" && pwd)
+  set -- "\$project"
+fi
 umask 077
 log_dir="\${XDG_STATE_HOME:-\$HOME/.local/state}/${package_name}"
 mkdir -p "\$log_dir"
 date -u >> "\$log_dir/launch.log"
-(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 setsid '${install_dir}/${window_starter_name}' "\$project" >> "\$log_dir/launch.log" 2>&1 &)
+(RIVER_PILOT_CLI=1 RUST_BACKTRACE=1 setsid '${install_dir}/${window_starter_name}' "\$@" >> "\$log_dir/launch.log" 2>&1 &)
 echo "${product_name} startup log: \$log_dir/launch.log"
 EOF
 chmod 0755 "$stage/cli-launcher"
@@ -306,6 +318,11 @@ Terminal=false
 Categories=Development;
 MimeType=x-scheme-handler/${url_scheme};
 StartupWMClass=${executable_name}
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec="${install_dir}/${window_starter_name}" --new-window
 EOF
 chmod 0644 "$stage/app.desktop"
 

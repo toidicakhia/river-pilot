@@ -28,10 +28,7 @@
 //! chain to the view holding it, wry's, whose `keyDown:` River Pilot replaces
 //! with one that hears it first.
 
-use std::sync::{
-    LazyLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::{collections::HashSet, sync::LazyLock};
 
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -350,21 +347,28 @@ fn menu_action_chords(
 static MENU_ACTION_CHORDS: LazyLock<RwLock<Vec<MenuChord>>> =
     LazyLock::new(|| RwLock::new(menu_action_chords(None)));
 
-/// Whether the window has an active `river-pilot-frame-key` listener ready to
-/// receive natively intercepted Windows menu chords. Stays `false` during
+/// The windows with an active `river-pilot-frame-key` listener ready to
+/// receive natively intercepted Windows menu chords. A window is not one during
 /// startup and startup failure (and after reload/unmount) so `bootstrap.ts`'s
 /// DOM `Ctrl+Q` handler receives ordinary `keydown` events instead of having
 /// `SetHandled(true)` swallow them.
-static LISTENER_READY: AtomicBool = AtomicBool::new(false);
+static LISTENERS_READY: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
 
-/// Updates whether the window's `river-pilot-frame-key` listener is attached.
-pub fn set_listener_ready(ready: bool) {
-    LISTENER_READY.store(ready, Ordering::Release);
+/// Updates whether the `river-pilot-frame-key` listener of the window labelled
+/// `window` is attached.
+pub fn set_listener_ready(window: &str, ready: bool) {
+    let mut listeners = LISTENERS_READY.write();
+    if ready {
+        listeners.insert(window.to_owned());
+    } else {
+        listeners.remove(window);
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn is_listener_ready() -> bool {
-    LISTENER_READY.load(Ordering::Acquire)
+fn is_listener_ready(window: &str) -> bool {
+    LISTENERS_READY.read().contains(window)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -473,9 +477,9 @@ fn wanted(
     Some(FrameKey::new(key, code, held, repeat))
 }
 
-/// Tells the window of `key`.
-fn tell(app: &tauri::AppHandle, key: FrameKey) {
-    if let Err(error) = app.emit(EVENT, key) {
+/// Tells the window labelled `window` of `key`.
+fn tell(app: &tauri::AppHandle, window: &str, key: FrameKey) {
+    if let Err(error) = app.emit_to(window, EVENT, key) {
         error!(%error, "telling the window of a key pressed in a preview");
     }
 }
@@ -878,6 +882,7 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
     };
 
     let app = window.app_handle().clone();
+    let heard_in = crate::browser::owner(window.label()).to_owned();
     window
         .with_webview(move |webview| {
             let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -933,10 +938,10 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
                     return Ok(());
                 };
                 let repeat = status.WasKeyDown.as_bool();
-                if (may_step && is_listener_ready() && history_press(held, &key))
+                if (may_step && is_listener_ready(&heard_in) && history_press(held, &key))
                     || (matches_menu_mods
                         && should_intercept_menu_chord(
-                            is_listener_ready(),
+                            is_listener_ready(&heard_in),
                             &MENU_ACTION_CHORDS.read(),
                             held,
                             &key,
@@ -949,12 +954,17 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
                     unsafe {
                         args.SetHandled(true)?;
                     }
-                    tell(&app, FrameKey::with_handled(key, code, held, repeat, true));
+                    tell(
+                        &app,
+                        &heard_in,
+                        FrameKey::with_handled(key, code, held, repeat, true),
+                    );
                     return Ok(());
                 }
                 if matches_quote_mods {
                     tell(
                         &app,
+                        &heard_in,
                         FrameKey::new(key, code, held, repeat).with_from_browser(from_browser),
                     );
                 }
@@ -995,10 +1005,11 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
     use tauri::Manager;
 
     let app = window.app_handle().clone();
+    let heard_in = crate::browser::owner(window.label()).to_owned();
     window
         .with_webview(move |webview| {
             if !from_browser {
-                take_history_presses(app.clone(), &webview.inner());
+                take_history_presses(app.clone(), heard_in.clone(), &webview.inner());
             }
             webview
                 .inner()
@@ -1014,7 +1025,7 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
                         if let Some(key) = wanted(held, false, || {
                             Some((gdk_key(press.keyval())?, xkb_code(press.hardware_keycode())))
                         }) {
-                            tell(&app, key.with_from_browser(from_browser));
+                            tell(&app, &heard_in, key.with_from_browser(from_browser));
                         }
                     }
                     Some(glib::Propagation::Proceed.into())
@@ -1025,7 +1036,7 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
 
 /// Hands the window each [`history_press`] before the page can take it.
 #[cfg(target_os = "linux")]
-fn take_history_presses(app: tauri::AppHandle, webview: &webkit2gtk::WebView) {
+fn take_history_presses(app: tauri::AppHandle, window: String, webview: &webkit2gtk::WebView) {
     use gtk::{glib::Propagation, prelude::*};
 
     // GDK does not mark a held key's repeats: the key that is down says so, by
@@ -1051,7 +1062,11 @@ fn take_history_presses(app: tauri::AppHandle, webview: &webkit2gtk::WebView) {
         };
         let pressed = Some(press.hardware_keycode());
         let repeat = down.replace(pressed) == pressed;
-        tell(&app, FrameKey::with_handled(key, "", held, repeat, true));
+        tell(
+            &app,
+            &window,
+            FrameKey::with_handled(key, "", held, repeat, true),
+        );
         Propagation::Stop
     });
 }
@@ -1119,10 +1134,16 @@ pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
     let ns_window = window.ns_window().context("Reaching the main NSWindow")?;
     // SAFETY: `ns_window` is the live main window, an NSWindow.
     let number: isize = unsafe { msg_send![&*ns_window.cast::<AnyObject>(), windowNumber] };
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            appkit::unregister_window(number);
+        }
+    });
     let app = window.app_handle().clone();
+    let label = window.label().to_owned();
     window
         .with_webview(move |webview| {
-            if let Err(error) = appkit::install(app, number, webview.inner()) {
+            if let Err(error) = appkit::install(app, label, number, webview.inner()) {
                 error!(error = %format!("{error:#}"), "keys pressed in a preview go unheard");
             }
         })
@@ -1133,16 +1154,23 @@ pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
 pub fn forward_browser(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
     use anyhow::Context;
     use objc2::{msg_send, runtime::AnyObject};
+    use tauri::Manager;
 
     let ns_window = window
         .ns_window()
         .context("Reaching the browser NSWindow")?;
     // SAFETY: `ns_window` is the live browser tab window, an NSWindow.
     let number: isize = unsafe { msg_send![&*ns_window.cast::<AnyObject>(), windowNumber] };
-    appkit::register_browser_window(number);
+    let app = window.app_handle().clone();
+    let heard_in = crate::browser::owner(window.label()).to_owned();
+    appkit::register_window(
+        number,
+        true,
+        std::sync::Arc::new(move |key| tell(&app, &heard_in, key)),
+    );
     window.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
-            appkit::unregister_browser_window(number);
+            appkit::unregister_window(number);
         }
     });
     Ok(())
@@ -1151,10 +1179,10 @@ pub fn forward_browser(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 mod appkit {
     use std::{
-        collections::HashSet,
+        collections::HashMap,
         ffi::c_void,
         panic::AssertUnwindSafe,
-        sync::{LazyLock, OnceLock},
+        sync::{Arc, LazyLock, OnceLock},
     };
 
     use anyhow::{Context, Result, bail};
@@ -1170,34 +1198,39 @@ mod appkit {
 
     type KeyDown = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
     /// What hears a key the page left unhandled: the window, through `tell`.
-    type Sink = Box<dyn Fn(FrameKey) + Send + Sync>;
+    type Sink = Arc<dyn Fn(FrameKey) + Send + Sync>;
 
-    /// The number of the main window, whose keys are heard, and what hears them.
-    static MAIN: OnceLock<(isize, Sink)> = OnceLock::new();
-    /// Numbers of live built-in browser tab child windows whose unhandled keys
-    /// are forwarded to the main window with `from_browser = true`.
-    static BROWSER_WINDOWS: LazyLock<RwLock<HashSet<isize>>> =
-        LazyLock::new(|| RwLock::new(HashSet::new()));
+    /// The windows whose keys are heard, by number, and what hears them: the
+    /// app's own, and with `from_browser` the live built-in browser tab child
+    /// windows, whose unhandled keys go to the app window they lie over.
+    static WINDOWS: LazyLock<RwLock<HashMap<isize, (bool, Sink)>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
     /// `keyDown:` as the web view's holder had it before `hook`.
     static ORIGINAL: OnceLock<KeyDown> = OnceLock::new();
 
-    pub fn register_browser_window(number: isize) {
-        BROWSER_WINDOWS.write().insert(number);
+    pub fn register_window(number: isize, from_browser: bool, sink: Sink) {
+        WINDOWS.write().insert(number, (from_browser, sink));
     }
 
-    pub fn unregister_browser_window(number: isize) {
-        BROWSER_WINDOWS.write().remove(&number);
+    pub fn unregister_window(number: isize) {
+        WINDOWS.write().remove(&number);
     }
 
     /// Replaces `keyDown:` on the class of the view holding `web_view`, the
-    /// main window's WKWebView, numbered `number`, so the window hears the
-    /// keys the page leaves unhandled.
-    pub fn install(app: tauri::AppHandle, number: isize, web_view: *mut c_void) -> Result<()> {
+    /// WKWebView of the app window labelled `label` and numbered `number`, so
+    /// the window hears the keys the page leaves unhandled. The windows' views
+    /// share that class, so only the first window's changes it.
+    pub fn install(
+        app: tauri::AppHandle,
+        label: String,
+        number: isize,
+        web_view: *mut c_void,
+    ) -> Result<()> {
         hook(
             wry_holder,
             number,
             web_view,
-            Box::new(move |key| tell(&app, key)),
+            Arc::new(move |key| tell(&app, &label, key)),
         )
     }
 
@@ -1242,6 +1275,10 @@ mod appkit {
         if !is_holder(class) {
             bail!("The web view is in a {:?}, not wry's view", class.name());
         }
+        if ORIGINAL.get().is_some() {
+            register_window(number, false, sink);
+            return Ok(());
+        }
         let selector = sel!(keyDown:);
         let method = class
             .instance_method(selector)
@@ -1249,9 +1286,10 @@ mod appkit {
         // SAFETY: `keyDown:` takes the view, its selector, and the event, and
         // returns nothing.
         let original = unsafe { std::mem::transmute::<Imp, KeyDown>(method.implementation()) };
-        if ORIGINAL.set(original).is_err() || MAIN.set((number, sink)).is_err() {
+        if ORIGINAL.set(original).is_err() {
             bail!("The key hook is already installed");
         }
+        register_window(number, false, sink);
         // SAFETY: replacing the method on the holder's own class, never NSView,
         // leaves every other class untouched. The replacement has the same
         // signature and calls `original` with every event it is sent.
@@ -1292,23 +1330,15 @@ mod appkit {
         }
     }
 
-    /// Tells the window of `press` when it is a key down in the main window or a
-    /// registered built-in browser tab window that could be a bound chord.
+    /// Tells the window of `press` when it is a key down in a registered app
+    /// window or built-in browser tab window that could be a bound chord.
     fn hear(press: &NSEvent) {
-        let Some((main, sink)) = MAIN.get() else {
-            return;
-        };
         // AppKit raises for `characters`, `keyCode` or `isARepeat` asked of
         // any other event.
         if press.r#type() != NSEventType::KeyDown {
             return;
         }
-        let number = press.windowNumber();
-        let from_browser = if number == *main {
-            false
-        } else if BROWSER_WINDOWS.read().contains(&number) {
-            true
-        } else {
+        let Some((from_browser, sink)) = WINDOWS.read().get(&press.windowNumber()).cloned() else {
             return;
         };
         let flags = press.modifierFlags();
@@ -1459,7 +1489,7 @@ mod appkit {
             let web_view = WebView::create();
             let web_view_ptr: *mut c_void = Retained::as_ptr(&web_view).cast_mut().cast();
             let sink = || -> Sink {
-                Box::new(|key: FrameKey| {
+                Arc::new(|key: FrameKey| {
                     assert_ne!(key.key, "p", "a panic in River Pilot's part");
                     TOLD.lock().expect("the told keys").push(key);
                 })
@@ -1467,7 +1497,7 @@ mod appkit {
 
             // A holder of a class it does not know is left as it was.
             assert!(hook(wry_holder, 7, web_view_ptr, sink()).is_err());
-            assert!(ORIGINAL.get().is_none() && MAIN.get().is_none());
+            assert!(ORIGINAL.get().is_none() && WINDOWS.read().is_empty());
             let send = |event: &NSEvent| {
                 // SAFETY: `keyDown:` takes an event and returns nothing.
                 let () = unsafe { msg_send![&*holder, keyDown: event] };
@@ -1478,7 +1508,9 @@ mod appkit {
 
             let stand_in = |class: &AnyClass| class.name() == c"RiverPilotTestKeyHolder";
             hook(stand_in, 7, web_view_ptr, sink()).expect("the hook goes in");
-            assert!(hook(stand_in, 7, web_view_ptr, sink()).is_err(), "once");
+            // Another window's view has the class already: hooked again, the
+            // hook would hand each event on to itself.
+            hook(stand_in, 9, web_view_ptr, sink()).expect("another window is heard");
             // ⌘E in the main window: the window hears it, and so does the holder.
             send(&key(NSEventModifierFlags::Command, "e", 0x0e, 7));
             assert_eq!(told(), ["e"]);
@@ -1508,7 +1540,7 @@ mod appkit {
 
             // A registered browser tab window forwards tab shortcuts with `from_browser = true`,
             // and stops forwarding once unregistered.
-            register_browser_window(42);
+            register_window(42, true, sink());
             send(&key(
                 NSEventModifierFlags::Command | NSEventModifierFlags::Option,
                 "\u{f703}",
@@ -1523,7 +1555,7 @@ mod appkit {
                 assert!(events[1].from_browser);
                 assert!(!events[0].from_browser);
             }
-            unregister_browser_window(42);
+            unregister_window(42);
             send(&key(
                 NSEventModifierFlags::Command | NSEventModifierFlags::Option,
                 "\u{f702}",

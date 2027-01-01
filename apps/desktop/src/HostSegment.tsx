@@ -28,7 +28,7 @@ export const CYCLE_HOST = 'river-pilot-cycle-host';
 export const HOST_MENU_SHOWS = 'river-pilot-host-menu-shows';
 /**
  * Asks to run on `host` (`''` for this machine). An unused `thread` moves
- * there; otherwise New Thread opens on that host, as ⌘⇧N does.
+ * there; otherwise New Thread opens on that host, as ⌘⌥N does.
  */
 export const NEW_THREAD_ON = 'river-pilot-new-thread-on';
 
