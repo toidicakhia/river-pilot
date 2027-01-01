@@ -730,6 +730,7 @@ impl Handle {
 struct RejectedCall {
     error: anyhow::Error,
     tokens: u64,
+    replay: compaction::ReasoningReplay,
     can_omit_images: bool,
 }
 
@@ -738,6 +739,7 @@ struct CompactionRun {
     calls: mpsc::UnboundedReceiver<compaction::SummaryCall>,
     split: usize,
     head_tokens: u64,
+    head_replay: compaction::ReasoningReplay,
     fallback: Vec<Item>,
     rejected: Option<RejectedCall>,
 }
@@ -757,6 +759,11 @@ struct ModelRun {
     preemptible: bool,
     /// `estimated_context_tokens` when the request went out.
     request_estimate: u64,
+    /// Active reasoning-replay policy used for `request_estimate`.
+    request_replay: compaction::ReasoningReplay,
+    /// Actual reasoning-replay policy the winning HTTP attempt serialized with,
+    /// reported via `StreamEvent::Answered`.
+    answered_replay: Option<compaction::ReasoningReplay>,
     /// `Routing::reasoning_included` of this request's response.
     reasoning_included: Option<bool>,
     /// When this attempt is a fallback resend without images, holds the
@@ -800,8 +807,10 @@ struct Loop {
     fixed: Breakdown,
     compacted_len: usize,
     compacted_head_tokens: u64,
+    /// Reasoning-replay policy under which `compacted_head_tokens` was measured.
+    compacted_head_replay: Option<compaction::ReasoningReplay>,
     compaction_left_us_over_trigger: bool,
-    requested_compaction: Option<compaction::Plan>,
+    requested_compaction: Option<(compaction::Plan, compaction::ReasoningReplay)>,
     /// How many original items the model has seen, as a prefix: its own
     /// output counts only when nothing unseen, such as a tool result that
     /// arrived mid-request, precedes it. Nothing past it is compacted.
@@ -842,6 +851,8 @@ struct Loop {
     /// items, and whether its total included past reasoning.
     calibration_estimate: u64,
     calibration_reasoning_included: Option<bool>,
+    /// Reasoning-replay policy under which `calibration_estimate` was computed.
+    calibration_replay: Option<compaction::ReasoningReplay>,
     captures: HashSet<PathBuf>,
     history_bounded: bool,
     /// The failing model call was already compacted and retried once. A call
@@ -907,6 +918,7 @@ struct SilentTick {
     pre_last_usage: Usage,
     pre_calibration_estimate: u64,
     pre_calibration_reasoning_included: Option<bool>,
+    pre_calibration_replay: Option<compaction::ReasoningReplay>,
     tick_id: Option<String>,
     disqualified: bool,
 }
@@ -1621,6 +1633,7 @@ pub fn spawn(
             fixed,
             compacted_len: 0,
             compacted_head_tokens: 0,
+            compacted_head_replay: None,
             compaction_left_us_over_trigger: false,
             requested_compaction: None,
             instructions,
@@ -1648,6 +1661,7 @@ pub fn spawn(
             last_usage: Usage::default(),
             calibration_estimate: 0,
             calibration_reasoning_included: None,
+            calibration_replay: None,
             captures: HashSet::new(),
             history_bounded: false,
             retried_after_compaction: false,
@@ -1885,11 +1899,13 @@ impl Loop {
         self.originals = history.originals;
         self.compacted_len = 0;
         self.compacted_head_tokens = 0;
+        self.compacted_head_replay = None;
         self.compaction_left_us_over_trigger = false;
         self.last_request = None;
         self.last_usage = Usage::default();
         self.calibration_estimate = 0;
         self.calibration_reasoning_included = None;
+        self.calibration_replay = None;
         self.history_bounded = false;
         self.reply_sent = false;
         self.held_answer = None;
@@ -2085,6 +2101,7 @@ impl Loop {
         self.last_usage = tick.pre_last_usage;
         self.calibration_estimate = tick.pre_calibration_estimate;
         self.calibration_reasoning_included = tick.pre_calibration_reasoning_included;
+        self.calibration_replay = tick.pre_calibration_replay;
         debug!(
             thread_id = %self.settings.thread_id,
             count,
@@ -2189,9 +2206,16 @@ impl Loop {
                             )
                         }
                     };
-                    let shrink_below = run.rejected.as_ref().map(|r| r.tokens);
+                    let shrink_below = run.rejected.as_ref().map(|r| (r.tokens, &r.replay));
                     if !self
-                        .apply_compaction(items, run.split, run.head_tokens, shrink_below, notice)
+                        .apply_compaction(
+                            items,
+                            run.split,
+                            run.head_tokens,
+                            run.head_replay,
+                            shrink_below,
+                            notice,
+                        )
                         .await?
                     {
                         if let Some(rejected) = run.rejected {
@@ -2286,9 +2310,35 @@ impl Loop {
                                 self.disqualify_silent_tick();
                                 self.emit(Event::Error(IMAGES_OMITTED_NOTICE.to_owned())).await;
                             }
-                            self.calibration_estimate = run.request_estimate
-                                + compaction::estimate_total(&completion.items);
+                            let actual_replay = run
+                                .answered_replay
+                                .unwrap_or_else(|| run.request_replay.clone());
+                            let request_estimate = if actual_replay == run.request_replay {
+                                run.request_estimate
+                            } else if let Some(last) = &self.last_request {
+                                // Only `Item::Reasoning` estimates depend on `ReasoningReplay`,
+                                // and neither `omit_images` nor late placeholder replacement
+                                // mutates reasoning items in `last.history`. Adjusting by the
+                                // reasoning delta keeps `request_estimate` aligned with
+                                // image-inclusive `self.history` without counting results that
+                                // landed while this call was in flight.
+                                let reasoning_delta = |policy: &compaction::ReasoningReplay| -> u64 {
+                                    last.history
+                                        .iter()
+                                        .filter(|item| matches!(item, Item::Reasoning(_)))
+                                        .map(|item| compaction::estimate_tokens_for(item, policy))
+                                        .sum()
+                                };
+                                let old_reasoning = reasoning_delta(&run.request_replay);
+                                let new_reasoning = reasoning_delta(&actual_replay);
+                                run.request_estimate.saturating_sub(old_reasoning) + new_reasoning
+                            } else {
+                                run.request_estimate
+                            };
+                            self.calibration_estimate = request_estimate
+                                + compaction::estimate_total_for(&completion.items, &actual_replay);
                             self.calibration_reasoning_included = run.reasoning_included;
+                            self.calibration_replay = Some(actual_replay);
                             self.completed(completion, run.answers_current_request, run.calls_running, run.input_id).await?
                         }
                         Ok(Err(ref error)) if let Some(RequestError::EmptyReasoningBurst { count, elapsed, unsafe_to_replay }) = error.downcast_ref() => {
@@ -2330,12 +2380,26 @@ impl Loop {
                                 && self.host.tool_unavailable("compact").is_none()
                             {
                                 self.retried_after_compaction = true;
+                                let rejected_replay = self.reasoning_replay();
                                 let rejected = RejectedCall {
                                     error,
                                     tokens: self.last_request.as_ref().map_or_else(
-                                        || self.request_tokens(&self.history),
-                                        |last| self.request_tokens(&last.history),
+                                        || {
+                                            self.request_tokens_with(
+                                                &self.history,
+                                                false,
+                                                &rejected_replay,
+                                            )
+                                        },
+                                        |last| {
+                                            self.request_tokens_with(
+                                                &last.history,
+                                                false,
+                                                &rejected_replay,
+                                            )
+                                        },
                                     ),
+                                    replay: rejected_replay,
                                     can_omit_images,
                                 };
                                 let Some(rejected) = self.compact(Some(rejected)).await? else {
@@ -2670,6 +2734,7 @@ impl Loop {
                 pre_last_usage: self.last_usage.clone(),
                 pre_calibration_estimate: self.calibration_estimate,
                 pre_calibration_reasoning_included: self.calibration_reasoning_included,
+                pre_calibration_replay: self.calibration_replay.clone(),
                 tick_id: id.clone(),
                 disqualified: false,
             });
@@ -2771,6 +2836,10 @@ impl Loop {
                     })
                     .await;
                 if let Phase::Sampling(run) = &mut self.phase {
+                    if discard {
+                        run.reasoning_included = None;
+                        run.answered_replay = None;
+                    }
                     if sent {
                         run.retrying = retry.is_some();
                     } else if discard {
@@ -2788,9 +2857,10 @@ impl Loop {
                     .emit_streaming(Event::ReasoningDelta { item_id, delta })
                     .await;
             }
-            StreamEvent::Answered(routing) => {
+            StreamEvent::Answered(mut routing) => {
                 if let Phase::Sampling(run) = &mut self.phase {
                     run.reasoning_included = routing.reasoning_included;
+                    run.answered_replay = routing.reasoning_replay.take();
                     let input_id = run.input_id.clone();
                     if !self.emit_streaming(Event::Delivered { input_id }).await {
                         return;
@@ -3056,10 +3126,10 @@ impl Loop {
             }
         }
         if !omit_images_now {
-            if let Some(plan) = self.requested_compaction.take() {
+            if let Some((plan, head_replay)) = self.requested_compaction.take() {
                 if self.host.tool_unavailable("compact").is_none() {
                     self.disqualify_silent_tick();
-                    let _ = self.start_compaction(plan, None).await?;
+                    let _ = self.start_compaction(plan, head_replay, None).await?;
                 }
             } else if self.host.tool_unavailable("compact").is_none() {
                 self.maybe_compact().await?;
@@ -3140,10 +3210,11 @@ impl Loop {
         {
             debug!(?prefix, "request prefix differs from the previous request");
         }
+        let replay = self.reasoning_replay();
         if !self
             .emit_streaming(Event::Context(Breakdown {
-                summary: compaction::estimate_total(&input[..split]),
-                conversation: compaction::estimate_total(&input[split..]),
+                summary: compaction::estimate_total_for(&input[..split], &replay),
+                conversation: compaction::estimate_total_for(&input[split..], &replay),
                 prefix,
                 ..self.fixed.clone()
             }))
@@ -3179,7 +3250,9 @@ impl Loop {
             calls_running: !self.running.is_empty(),
             retrying: false,
             preemptible: true,
-            request_estimate: self.estimated_context_tokens(),
+            request_estimate: self.request_tokens_with(&self.history, false, &replay),
+            request_replay: replay,
+            answered_replay: None,
             reasoning_included: None,
             omitted_images: pending_omission,
             omitted_notice_emitted: false,
@@ -3331,6 +3404,10 @@ impl Loop {
         self.fixed.system + self.fixed.project_docs + self.fixed.skills + self.fixed.tools
     }
 
+    fn reasoning_replay(&self) -> compaction::ReasoningReplay {
+        self.client.reasoning_replay(&self.settings.model)
+    }
+
     /// Estimated token size of an outgoing request carrying `items` alongside
     /// the thread's fixed `instructions` and tool definitions.
     fn request_tokens<'a>(&self, items: impl IntoIterator<Item = &'a Item>) -> u64 {
@@ -3342,6 +3419,16 @@ impl Loop {
         items: impl IntoIterator<Item = &'a Item>,
         tools_read_only: bool,
     ) -> u64 {
+        let replay = self.reasoning_replay();
+        self.request_tokens_with(items, tools_read_only, &replay)
+    }
+
+    fn request_tokens_with<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a Item>,
+        tools_read_only: bool,
+        replay: &compaction::ReasoningReplay,
+    ) -> u64 {
         let fixed = if tools_read_only && self.client.omits_tools_on_read_only(&self.settings.model)
         {
             self.fixed_tokens().saturating_sub(self.fixed.tools)
@@ -3351,7 +3438,7 @@ impl Loop {
         fixed
             + items
                 .into_iter()
-                .map(compaction::estimate_tokens)
+                .map(|item| compaction::estimate_tokens_for(item, replay))
                 .sum::<u64>()
     }
 
@@ -3360,14 +3447,19 @@ impl Loop {
     }
 
     fn context_tokens(&self) -> u64 {
-        compaction::context_tokens(
-            &self.history,
-            self.estimated_context_tokens(),
-            Some(compaction::Calibration {
+        let replay = self.reasoning_replay();
+        let calibration = (self.calibration_replay.as_ref() == Some(&replay)).then_some(
+            compaction::Calibration {
                 total_tokens: self.last_usage.total_tokens,
                 estimate: self.calibration_estimate,
                 reasoning_included: self.calibration_reasoning_included,
-            }),
+            },
+        );
+        compaction::context_tokens_for(
+            &self.history,
+            self.request_tokens_with(&self.history, false, &replay),
+            calibration,
+            &replay,
         )
     }
 
@@ -3428,8 +3520,11 @@ impl Loop {
     /// every later call is refused the same way. Returns `Some(rejected)` when
     /// compaction was skipped so the caller can finish failing it.
     async fn compact(&mut self, rejected: Option<RejectedCall>) -> Result<Option<RejectedCall>> {
-        let stuck = (self.compaction_left_us_over_trigger && rejected.is_none())
-            .then_some(self.compacted_head_tokens);
+        let replay = self.reasoning_replay();
+        let stuck = (self.compaction_left_us_over_trigger
+            && rejected.is_none()
+            && self.compacted_head_replay.as_ref() == Some(&replay))
+        .then_some(self.compacted_head_tokens);
         let mut budget = self.budget();
         if let Some(RequestError::OverSizeLimit { limit, .. }) =
             rejected.as_ref().and_then(|r| r.error.downcast_ref())
@@ -3443,28 +3538,41 @@ impl Loop {
             budget.max_trigger_tokens = Some(cap.map_or(room, |cap| cap.min(room)).max(1));
             budget.keep_tokens = budget.keep_tokens.min(room / 4);
         }
-        let Some(plan) = compaction::plan(&self.originals, self.sent, &budget, stuck) else {
+        let Some(plan) = compaction::plan_for(&self.originals, self.sent, &budget, stuck, &replay)
+        else {
             debug!("compaction: nothing to compact yet");
             return Ok(rejected);
         };
-        let Some(rejected) = self.start_compaction(plan, rejected).await? else {
+        let Some(rejected) = self
+            .start_compaction(plan, replay.clone(), rejected)
+            .await?
+        else {
             return Ok(None);
         };
         if self.stop_pending() {
             return Ok(Some(rejected));
         }
         let fallback = (self.sent == self.originals.len())
-            .then(|| compaction::plan_unprotected(&self.history, self.history.len(), &budget))
+            .then(|| {
+                compaction::plan_unprotected_for(
+                    &self.history,
+                    self.history.len(),
+                    &budget,
+                    &replay,
+                )
+            })
             .flatten()
             .filter(|plan| plan.split == self.history.len())
             .map(|mut plan| {
                 plan.split = self.originals.len();
-                plan.head_tokens = compaction::estimate_total(&self.originals);
+                plan.head_tokens = compaction::estimate_total_for(&self.originals, &replay);
                 plan
             })
-            .or_else(|| compaction::plan_unprotected(&self.originals, self.sent, &budget));
+            .or_else(|| {
+                compaction::plan_unprotected_for(&self.originals, self.sent, &budget, &replay)
+            });
         match fallback {
-            Some(plan) => self.start_compaction(plan, Some(rejected)).await,
+            Some(plan) => self.start_compaction(plan, replay, Some(rejected)).await,
             None => Ok(Some(rejected)),
         }
     }
@@ -3472,6 +3580,7 @@ impl Loop {
     async fn start_compaction(
         &mut self,
         plan: compaction::Plan,
+        head_replay: compaction::ReasoningReplay,
         rejected: Option<RejectedCall>,
     ) -> Result<Option<RejectedCall>> {
         if self.stop_pending() {
@@ -3479,9 +3588,16 @@ impl Loop {
         }
         match plan.summary {
             compaction::Summary::Local(items) => {
-                let shrink_below = rejected.as_ref().map(|r| r.tokens);
+                let shrink_below = rejected.as_ref().map(|r| (r.tokens, &r.replay));
                 if !self
-                    .apply_compaction(items, plan.split, plan.head_tokens, shrink_below, None)
+                    .apply_compaction(
+                        items,
+                        plan.split,
+                        plan.head_tokens,
+                        head_replay,
+                        shrink_below,
+                        None,
+                    )
                     .await?
                 {
                     return Ok(rejected);
@@ -3489,11 +3605,16 @@ impl Loop {
                 debug!("compaction: cleared tool activity, no model call");
             }
             compaction::Summary::Model { input, fallback } => {
-                if let Some(limit) = rejected.as_ref().map(|r| r.tokens) {
+                if let Some((limit, limit_replay)) =
+                    rejected.as_ref().map(|r| (r.tokens, &r.replay))
+                {
                     let scratchpad = self.seen.get(Durable::Scratchpad).unwrap_or("");
                     let prompt = Item::user_text(compaction::summary_prompt(scratchpad));
-                    if self.request_tokens_for(input.iter().chain(std::iter::once(&prompt)), true)
-                        >= limit
+                    if self.request_tokens_with(
+                        input.iter().chain(std::iter::once(&prompt)),
+                        true,
+                        limit_replay,
+                    ) >= limit
                     {
                         debug!(
                             "compaction: model summary request is not smaller than rejected request; trying local fallback"
@@ -3503,7 +3624,8 @@ impl Loop {
                                 fallback,
                                 plan.split,
                                 plan.head_tokens,
-                                Some(limit),
+                                head_replay,
+                                Some((limit, limit_replay)),
                                 None,
                             )
                             .await?
@@ -3554,6 +3676,7 @@ impl Loop {
                     calls: calls_rx,
                     split: plan.split,
                     head_tokens: plan.head_tokens,
+                    head_replay,
                     fallback,
                     rejected,
                 });
@@ -3583,7 +3706,8 @@ impl Loop {
         compacted: Vec<Item>,
         split: usize,
         head_tokens: u64,
-        shrink_below: Option<u64>,
+        head_replay: compaction::ReasoningReplay,
+        shrink_below: Option<(u64, &compaction::ReasoningReplay)>,
         before_emit: Option<String>,
     ) -> Result<bool> {
         let budget = self.budget();
@@ -3599,8 +3723,9 @@ impl Loop {
         compaction::settle_placeholders(&mut history);
         let repaired = compaction::repair(&mut history, &pending);
         let durables = self.durable_items();
-        if let Some(limit) = shrink_below {
-            let after = self.request_tokens(history.iter().chain(&durables));
+        if let Some((limit, limit_replay)) = shrink_below {
+            let after =
+                self.request_tokens_with(history.iter().chain(&durables), false, limit_replay);
             if after >= limit {
                 debug!(
                     limit,
@@ -3621,9 +3746,13 @@ impl Loop {
         }
         self.compacted_len = compacted_len;
         self.compacted_head_tokens = head_tokens;
+        self.compacted_head_replay = Some(head_replay);
         self.history = history.clone();
         self.images_omitted = None;
         self.last_usage = Usage::default();
+        self.calibration_estimate = 0;
+        self.calibration_reasoning_included = None;
+        self.calibration_replay = None;
         self.emit(Event::Compacted(history)).await;
         for item in durables {
             self.append(item).await?;
@@ -3944,11 +4073,14 @@ impl Loop {
                             continue;
                         }
                         if self.requested_compaction.is_none() {
-                            self.requested_compaction = compaction::requested_plan(
+                            let replay = self.reasoning_replay();
+                            self.requested_compaction = compaction::requested_plan_for(
                                 &self.originals,
                                 self.sent,
                                 &self.budget(),
-                            );
+                                &replay,
+                            )
+                            .map(|plan| (plan, replay));
                         }
                         let requested = self.requested_compaction.is_some();
                         self.finish(

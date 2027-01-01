@@ -1335,3 +1335,81 @@ it('sends a field’s save once when it is left by closing, while the save is un
   });
   expect(close).toHaveBeenCalledOnce();
 });
+
+it('offers the decision model only when the host supports it and saves its model and approval switch', async () => {
+  // Older daemons have no decision field and no controls.
+  await go('Agent');
+  expect(container.querySelector('[data-search="decision.model"]')).toBeNull();
+  expect(container.querySelector('[data-search="decision.approvals"]')).toBeNull();
+
+  vi.mocked(backend).mockResolvedValue({
+    models: [
+      { id: 'openai/gpt-6-luna', api: 'responses', nextMessage: true },
+      { id: 'chat/qwen3:8b', api: 'chat' },
+      { id: 'offline/other', api: 'responses', endpoint: 'offline' },
+    ],
+    errors: [{ endpoint: 'offline', error: 'failed to refresh' }],
+    sounds: [],
+  });
+  const config = {
+    ...defaultConfig,
+    providers: [{ ...defaultConfig.providers[0], baseUrl: 'https://decision.test/v1' }],
+    policy: { edits: 'ask' as const, shell: 'auto' as const },
+    decision: { model: '', approvals: false },
+  };
+  await renderSettings(config);
+  await go('Agent');
+  const picker = container.querySelector<HTMLButtonElement>('[data-search="decision.model"]')!;
+  expect(picker).not.toBeNull();
+  expect(picker.closest('section')?.dataset.group).toBe('Model');
+  expect(picker.value).toBe('');
+  expect(picker.textContent).toContain('Off');
+  const switchControl = container.querySelector<HTMLInputElement>(
+    '[data-search="decision.approvals"] input',
+  )!;
+  expect(switchControl.disabled).toBe(true);
+  const help = container.querySelector('#decision-model-help')!.textContent!;
+  expect(help).toContain('Ask first');
+  expect(help).toContain('never grants');
+  expect(help).not.toContain('networks');
+
+  await act(async () => picker.click());
+  const options = [...container.querySelectorAll<HTMLElement>('.completion-options [role="option"]')];
+  expect(options.map((item) => item.dataset.value)).toEqual([
+    '',
+    'chat/qwen3:8b',
+    'openai/gpt-6-luna',
+  ]);
+  expect(options.some((option) => option.querySelector('small'))).toBe(false);
+
+  await act(async () => options[1].click());
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { decision: { model: 'chat/qwen3:8b' } },
+  });
+  vi.mocked(action).mockClear();
+
+  await renderSettings({ ...config, decision: { model: 'chat/qwen3:8b', approvals: false } });
+  await go('Agent');
+  const enabled = container.querySelector<HTMLInputElement>(
+    '[data-search="decision.approvals"] input',
+  )!;
+  expect(enabled.disabled).toBe(false);
+  expect(enabled.checked).toBe(false);
+  await act(async () => enabled.click());
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { decision: { approvals: true } },
+  });
+
+  // With both policies on Auto, the switch explains why no request reaches it.
+  await renderSettings({
+    ...config,
+    policy: { edits: 'auto', shell: 'auto' },
+    decision: { model: 'chat/qwen3:8b', approvals: true },
+  });
+  await go('Agent');
+  expect(container.textContent).toContain(
+    'Decision model only sees requests that would otherwise ask you',
+  );
+});

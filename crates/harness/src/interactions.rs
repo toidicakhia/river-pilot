@@ -281,13 +281,8 @@ fn input_steps(
                 steps.push(json!({"type":if message.role == Role::Assistant {"model_output"} else {"user_input"},"content":content}));
             }
             Item::Reasoning(reasoning) if reasoning.source() == ReasoningSource::Gemini => {
-                let signature = reasoning
-                    .encrypted_content
-                    .as_deref()
-                    .context("Gemini thought is missing its signature")?;
-                let step = reasoning.native_step.clone().unwrap_or_else(
-                    || json!({"type":"thought","signature":signature,"summary":reasoning.summary}),
-                );
+                let step =
+                    thought_step(reasoning).context("Gemini thought is missing its signature")?;
                 step_signed |= signed(&step);
                 steps.push(step);
                 after_tool_step = false;
@@ -794,7 +789,10 @@ impl InteractionsClient {
         drop(outgoing);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
-            .with_attempt(sent_at, auth_resends);
+            .with_attempt(sent_at, auth_resends)
+            .with_reasoning_replay(
+                self.reasoning_replay(body["model"].as_str().unwrap_or_default()),
+            );
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut diagnostics =
             StreamDiagnostics::new("interactions", self.endpoint(), body, &response);
@@ -969,6 +967,22 @@ impl ResponsesClient for InteractionsClient {
     fn omits_tools_on_read_only(&self, _model: &str) -> bool {
         true
     }
+
+    fn reasoning_replay(&self, _model: &str) -> crate::compaction::ReasoningReplay {
+        crate::compaction::ReasoningReplay::Interactions
+    }
+}
+
+/// The Interactions thought step for `reasoning`, or `None` when the item is
+/// not a signed Gemini thought.
+pub(crate) fn thought_step(reasoning: &Reasoning) -> Option<Value> {
+    if reasoning.source() != ReasoningSource::Gemini {
+        return None;
+    }
+    let signature = reasoning.encrypted_content.as_deref()?;
+    Some(reasoning.native_step.clone().unwrap_or_else(
+        || json!({"type":"thought","signature":signature,"summary":reasoning.summary}),
+    ))
 }
 
 fn annotate(part: &mut Value, delta: &Value) -> Result<(), RequestError> {

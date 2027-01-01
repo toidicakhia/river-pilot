@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the release APK, signs it with the release key, and checks the signature.
+# Builds a release APK, or a Google Play AAB with --play, and verifies the signed artifacts.
 # The River Pilot Android workflow runs this; see README.md for the key and a local run.
 set -euo pipefail
 
@@ -7,11 +7,18 @@ cd "$(dirname "$0")/.."
 . scripts/env.sh
 
 # 2100000000 is the largest version code Android tools and Google Play accept.
-if [ $# -ne 1 ] || ! [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] || [ "$1" -gt 2100000000 ]; then
-    echo "usage: $0 <version-code>, from 1 to 2100000000" >&2
+if [ $# -lt 1 ] || [ $# -gt 2 ] || ! [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] || [ "$1" -gt 2100000000 ] || { [ $# -eq 2 ] && [ "$2" != --play ]; }; then
+    echo "usage: $0 <version-code> [--play], from 1 to 2100000000" >&2
     exit 2
 fi
 version_code=$1
+variant=release
+tasks=(:app:assembleRelease)
+if [ "${2:-}" = --play ]; then
+    variant=play
+    # Check the matching APK with the existing native-library, R8 and notices validators.
+    tasks=(:app:assemblePlay :app:bundlePlay)
+fi
 
 if [[ ! ${RIVER_PILOT_MIXPANEL_TOKEN:-} =~ ^[[:space:]]*([0-9a-fA-F]{32})?[[:space:]]*$ ]]; then
     echo "RIVER_PILOT_MIXPANEL_TOKEN must be empty or 32 hexadecimal digits" >&2
@@ -67,14 +74,14 @@ for spec in \
     args+=("-PriverPilot.$prop=$val")
 done
 
-./gradlew --console=plain "${args[@]}" :app:assembleRelease
+./gradlew --console=plain "${args[@]}" "${tasks[@]}"
 
-built=app/build/outputs/apk/release/app-release.apk
+built="app/build/outputs/apk/$variant/app-$variant.apk"
 scripts/check-notices.sh "$built"
 python3 scripts/check-native-libs.py "$built"
-python3 scripts/check-r8-keeps.py "$built" app/build/outputs/mapping/release/mapping.txt \
-    app/build/outputs/mapping/release/usage.txt
-out=build/release
+python3 scripts/check-r8-keeps.py "$built" "app/build/outputs/mapping/$variant/mapping.txt" \
+    "app/build/outputs/mapping/$variant/usage.txt"
+out="build/$variant"
 mkdir -p "$out"
 apk="$out/river-pilot-android.apk"
 cp "$built" "$apk"
@@ -93,3 +100,15 @@ echo "apk=$PWD/$apk"
 echo "version_code=$version_code"
 echo "sha256=$digest"
 echo "certificate_sha256=$certificate"
+
+if [ "$variant" = play ]; then
+    bundle=app/build/outputs/bundle/play/app-play.aab
+    jarsigner=${JAVA_HOME:+$JAVA_HOME/bin/}jarsigner
+    "$jarsigner" -verify -strict -keystore "$RIVER_PILOT_ANDROID_KEYSTORE_PATH" \
+        -storepass:env RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD "$bundle" "$RIVER_PILOT_ANDROID_KEY_ALIAS"
+    unzip -p "$bundle" base/assets/THIRD-PARTY-NOTICES.txt | \
+        cmp - app/build/generated/third-party-notices/THIRD-PARTY-NOTICES.txt
+    cp "$bundle" "$out/river-pilot-android.aab"
+    echo "aab=$PWD/$out/river-pilot-android.aab"
+    echo "aab_sha256=$(shasum -a 256 "$out/river-pilot-android.aab" | cut -d ' ' -f 1)"
+fi

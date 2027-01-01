@@ -77,6 +77,9 @@ import {
 import type { SettingTarget } from './settingsIndex';
 import { resetUsage, track } from './usage';
 
+const everyModel = () => true;
+const noModelRecommended = () => false;
+
 const THREAD_LIST_SIDES = [false, true].map((mirrored) => ({
   value: mirrored,
   name: mirrored ? 'Right' : 'Left',
@@ -391,6 +394,12 @@ export function Settings({
       };
     return { effort, levels: [...new Set([...modelEfforts(reviewer), effort])].filter(Boolean) };
   })();
+  const decisionModel = String(
+    edits.get('decision.model')?.value ?? config.decision?.model ?? '',
+  );
+  const decisionApprovals = Boolean(
+    edits.get('decision.approvals')?.value ?? config.decision?.approvals,
+  );
   const queuedEdits = useRef(edits);
   const pending = useRef(new Set<Promise<boolean>>());
   const [saveState, setSaveState] = useState('');
@@ -1166,10 +1175,75 @@ export function Settings({
                       </p>
                     </>
                   )}
+                  {config.decision && (
+                    <>
+                      <CompletionModelPicker
+                        catalog={catalog.error ? undefined : catalog.list}
+                        labels={modelLabels}
+                        value={decisionModel}
+                        choose={(model) => {
+                          void set(['decision', 'model'], model);
+                          if (!model && decisionApprovals)
+                            void set(['decision', 'approvals'], false);
+                        }}
+                        title="Decision model"
+                        dataSearch="decision.model"
+                        describedBy="decision-model-help"
+                        emptyLabel="Off"
+                        searchLabel="Search decision models"
+                        listLabel="Decision models"
+                        include={everyModel}
+                        recommended={noModelRecommended}
+                      />
+                      <p className="muted" id="decision-model-help">
+                        A one-shot model that can approve routine requests instead of asking you.
+                        It is off until you choose a model and turn on approval decisions under
+                        Permissions. It sees only requests that would otherwise ask you — set File
+                        edits or Shell commands to Ask first — and may allow only file edits, shell
+                        commands and simulator app actions you could already allow for the
+                        thread; restricted edits, sharing, outside-workspace actions and everything
+                        else still ask you. It never declines and never grants a rule for the whole
+                        thread. Requests through a ChatGPT sign-in count toward its usage.
+                      </p>
+                    </>
+                  )}
                 </SettingsGroup>
                 <SettingsGroup title="Permissions">
                   {auto(['policy', 'edits'], config.policy.edits, 'File edits')}
                   {auto(['policy', 'shell'], config.policy.shell, 'Shell commands')}
+                  {config.decision && (
+                    <>
+                      <label className="check" data-search="decision.approvals">
+                        <input
+                          type="checkbox"
+                          aria-describedby="decision-approvals-help"
+                          checked={decisionApprovals}
+                          disabled={!decisionModel}
+                          onChange={(event) => {
+                            void set(['decision', 'approvals'], event.target.checked);
+                          }}
+                        />
+                        <span>Let the decision model approve routine requests</span>
+                      </label>
+                      <p className="muted" id="decision-approvals-help">
+                        Only requests that would otherwise wait for you are considered, and only
+                        when File edits or Shell commands above is Ask first. The chosen model
+                        receives the request text, the thread&apos;s title and workspace, an
+                        excerpt of your latest message and the thread instructions, and answers
+                        allow or asks you. It never declines and never grants a rule for the whole
+                        thread.
+                      </p>
+                      {decisionApprovals &&
+                        decisionModel &&
+                        config.policy.edits === 'auto' &&
+                        config.policy.shell === 'auto' && (
+                          <p className="muted">
+                            Decision model only sees requests that would otherwise ask you: set
+                            File edits or Shell commands to Ask first to use it.
+                          </p>
+                        )}
+                    </>
+                  )}
                 </SettingsGroup>
                 <SettingsGroup title="Messages">
                   <label data-search="sendMessage composer enter newline multiline">

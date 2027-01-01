@@ -14003,3 +14003,867 @@ async fn eval_multi_turn_workspace_compaction_retains_task_and_reports_usage() {
     );
     handle.kill();
 }
+
+#[tokio::test]
+async fn chat_without_reasoning_text_excludes_unsent_reasoning_from_breakdown_and_trigger() {
+    use river_pilot_harness::compaction::ReasoningReplay;
+    use river_pilot_harness::item::{Reasoning, ReasoningSource, ReasoningTag};
+
+    struct ChatNoReasoningClient {
+        replies: Mutex<VecDeque<Completion>>,
+        requests: Mutex<Vec<Request>>,
+    }
+
+    impl ResponsesClient for ChatNoReasoningClient {
+        fn stream<'a>(
+            &'a self,
+            request: &'a Request,
+            _sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            self.requests.lock().push(request.clone());
+            let next = self.replies.lock().pop_front().expect("scripted reply");
+            Box::pin(async move { Ok(next) })
+        }
+
+        fn reasoning_replay(&self, _model: &str) -> ReasoningReplay {
+            ReasoningReplay::Chat {
+                source: ReasoningSource::scope("deepseek"),
+                reasoning_text: false,
+                open_router_model: None,
+            }
+        }
+    }
+
+    let make_reasoning = |id: &str, chars: usize| {
+        Item::Reasoning(Reasoning {
+            kind: ReasoningTag::Reasoning,
+            id: id.into(),
+            summary: Vec::new(),
+            content: vec![json!({"type": "reasoning_text", "text": "r".repeat(chars)})],
+            encrypted_content: None,
+            native_step: None,
+            source: Some(ReasoningSource::scope("deepseek")),
+        })
+    };
+
+    // Seed 120 KB of unsent plaintext reasoning (~30k raw tokens) on a 25k window
+    // (trigger = 18k). With `last_usage == 0` (freshly reloaded thread), legacy
+    // estimation would immediately compact and inflate Breakdown.conversation.
+    let prior = vec![
+        Item::user_text("earlier request"),
+        make_reasoning("r_old_1", 60_000),
+        make_reasoning("r_old_2", 60_000),
+        assistant("earlier answer"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    fs_err::write(dir.path().join("ok.txt"), "ok\n").unwrap();
+    let client = Arc::new(ChatNoReasoningClient {
+        replies: Mutex::new(VecDeque::from([
+            Completion {
+                items: vec![
+                    make_reasoning("r_new_1", 40_000),
+                    call("c1", "read_file", json!({"path": "ok.txt"})),
+                ],
+                usage: Usage {
+                    input_tokens: 1_500,
+                    output_tokens: 10_200,
+                    reasoning_output_tokens: 10_000,
+                    total_tokens: 11_700,
+                    ..Usage::default()
+                },
+                response_id: "resp_1".into(),
+                ..Completion::default()
+            },
+            Completion {
+                items: vec![make_reasoning("r_new_2", 40_000), assistant("all done")],
+                usage: Usage {
+                    input_tokens: 1_700,
+                    output_tokens: 10_100,
+                    reasoning_output_tokens: 10_000,
+                    total_tokens: 11_800,
+                    ..Usage::default()
+                },
+                response_id: "resp_2".into(),
+                ..Completion::default()
+            },
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let mut config = settings(dir.path());
+    config.window = 25_000;
+    config.reserved_output_tokens = 2_000;
+    config.compaction_threshold = 0.8;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        config,
+        History {
+            active: prior.clone(),
+            originals: prior,
+            ..History::default()
+        },
+        client.clone(),
+        host,
+        tx,
+    );
+
+    say(&handle, "next question").await;
+    let seen = drain_until(&mut events, idle).await;
+
+    assert!(
+        !seen.iter().any(|e| matches!(e, Event::Compacted(_))),
+        "unsent reasoning must not trigger compaction on reload or mid-turn"
+    );
+    let breakdowns: Vec<_> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Context(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(breakdowns.len(), 2);
+    for breakdown in breakdowns {
+        assert!(
+            breakdown.conversation < 2_000,
+            "unsent reasoning inflated conversation breakdown: {}",
+            breakdown.conversation
+        );
+    }
+    assert!(seen.iter().any(|e| assistant_said(e, "all done")));
+    handle.kill();
+}
+
+#[tokio::test]
+async fn calibration_recomputes_when_reasoning_replay_narrows_after_first_call() {
+    use river_pilot_harness::compaction::ReasoningReplay;
+    use river_pilot_harness::item::{Reasoning, ReasoningSource, ReasoningTag};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct NarrowingClient {
+        narrowed: AtomicBool,
+        replies: Mutex<VecDeque<Completion>>,
+    }
+
+    impl ResponsesClient for NarrowingClient {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a Request,
+            sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            self.narrowed.store(true, Ordering::SeqCst);
+            let next = self.replies.lock().pop_front().expect("scripted reply");
+            Box::pin(async move {
+                let _ = sink
+                    .send(StreamEvent::Answered(
+                        river_pilot_harness::Routing::default().with_reasoning_replay(
+                            ReasoningReplay::Chat {
+                                source: ReasoningSource::scope("gw"),
+                                reasoning_text: false,
+                                open_router_model: None,
+                            },
+                        ),
+                    ))
+                    .await;
+                Ok(next)
+            })
+        }
+
+        fn reasoning_replay(&self, _model: &str) -> ReasoningReplay {
+            if self.narrowed.load(Ordering::SeqCst) {
+                ReasoningReplay::Chat {
+                    source: ReasoningSource::scope("gw"),
+                    reasoning_text: false,
+                    open_router_model: None,
+                }
+            } else {
+                ReasoningReplay::All
+            }
+        }
+    }
+
+    let prior = vec![
+        Item::user_text("first turn"),
+        Item::Reasoning(Reasoning {
+            kind: ReasoningTag::Reasoning,
+            id: "r_gw".into(),
+            summary: Vec::new(),
+            content: vec![json!({"type": "reasoning_text", "text": "x".repeat(40_000)})],
+            encrypted_content: None,
+            native_step: None,
+            source: Some(ReasoningSource::scope("gw")),
+        }),
+        assistant("first reply"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    fs_err::write(dir.path().join("big.txt"), "z".repeat(12_000)).unwrap();
+    let client = Arc::new(NarrowingClient {
+        narrowed: AtomicBool::new(false),
+        replies: Mutex::new(VecDeque::from([
+            // Call 1 returns usage just below trigger (24_000) and dispatches a tool
+            // whose 12 KB output (~3_000 tokens) pushes the thread past trigger (24_000).
+            Completion {
+                items: vec![call("c1", "read_file", json!({"path": "big.txt"}))],
+                usage: Usage {
+                    input_tokens: 21_500,
+                    output_tokens: 500,
+                    total_tokens: 22_000,
+                    ..Usage::default()
+                },
+                response_id: "resp_1".into(),
+                ..Completion::default()
+            },
+            Completion {
+                items: vec![assistant("after compaction")],
+                usage: Usage {
+                    input_tokens: 3_000,
+                    output_tokens: 100,
+                    total_tokens: 3_100,
+                    ..Usage::default()
+                },
+                response_id: "resp_2".into(),
+                ..Completion::default()
+            },
+        ])),
+    });
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let mut config = settings(dir.path());
+    // Trigger = 0.8 * 30_000 - 0 = 24_000. Call 1 sends before narrowing (raw estimate
+    // ~11_000 + fixed < 24_000, so no compaction before Call 1); after Call 1 narrows,
+    // total_tokens (22_000) + tool output (~3_000) = ~25_000 >= 24_000 -> must compact!
+    config.window = 30_000;
+    config.reserved_output_tokens = 0;
+    config.compaction_threshold = 0.8;
+    config.compaction_keep_tokens = 500;
+    config.compaction_keep_messages = 1;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        config,
+        History {
+            active: prior.clone(),
+            originals: prior,
+            ..History::default()
+        },
+        client,
+        host,
+        tx,
+    );
+
+    say(&handle, "run big output").await;
+    let seen = drain_until(&mut events, idle).await;
+
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::Compacted(_))),
+        "recomputed calibration_estimate must preserve tool-output delta after replay narrows"
+    );
+    assert!(seen.iter().any(|e| assistant_said(e, "after compaction")));
+    handle.kill();
+}
+
+#[tokio::test]
+async fn calibration_falls_back_to_fresh_estimate_when_replay_changes_between_calls() {
+    use river_pilot_harness::compaction::ReasoningReplay;
+    use river_pilot_harness::item::{Reasoning, ReasoningSource, ReasoningTag};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleReplayClient {
+        replay_off: Arc<AtomicBool>,
+        replies: Mutex<VecDeque<Completion>>,
+    }
+
+    impl ResponsesClient for ToggleReplayClient {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a Request,
+            _sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            let next = self.replies.lock().pop_front().expect("scripted reply");
+            Box::pin(async move { Ok(next) })
+        }
+
+        fn reasoning_replay(&self, _model: &str) -> ReasoningReplay {
+            ReasoningReplay::Chat {
+                source: ReasoningSource::scope("cfg"),
+                reasoning_text: !self.replay_off.load(Ordering::SeqCst),
+                open_router_model: None,
+            }
+        }
+    }
+
+    let replay_off = Arc::new(AtomicBool::new(false));
+    let prior = vec![
+        Item::user_text("first turn"),
+        Item::Reasoning(Reasoning {
+            kind: ReasoningTag::Reasoning,
+            id: "r_cfg".into(),
+            summary: Vec::new(),
+            content: vec![json!({"type": "reasoning_text", "text": "r".repeat(60_000)})],
+            encrypted_content: None,
+            native_step: None,
+            source: Some(ReasoningSource::scope("cfg")),
+        }),
+        assistant("first reply"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(ToggleReplayClient {
+        replay_off: replay_off.clone(),
+        replies: Mutex::new(VecDeque::from([
+            // Turn 1 completes while `reasoning_text = true`, calibrating with a high
+            // `calibration_estimate` that includes the 60 KB prior reasoning plus 40 KB
+            // new reasoning (~25k tokens total), strictly above Turn 2's ~19k message.
+            Completion {
+                items: vec![
+                    Item::Reasoning(Reasoning {
+                        kind: ReasoningTag::Reasoning,
+                        id: "r_cfg_2".into(),
+                        summary: Vec::new(),
+                        content: vec![
+                            json!({"type": "reasoning_text", "text": "r".repeat(40_000)}),
+                        ],
+                        encrypted_content: None,
+                        native_step: None,
+                        source: Some(ReasoningSource::scope("cfg")),
+                    }),
+                    assistant("turn one done"),
+                ],
+                usage: Usage {
+                    input_tokens: 16_000,
+                    output_tokens: 100,
+                    total_tokens: 16_100,
+                    ..Usage::default()
+                },
+                response_id: "resp_1".into(),
+                ..Completion::default()
+            },
+            // Turn 2 runs after config toggles `reasoning_text = false` and sends a huge
+            // user message (~19k tokens) that exceeds trigger (20k) with fixed overhead; without
+            // `calibration_replay` mismatch detection, the stale high `calibration_estimate`
+            // would clamp `saturating_sub` to 0 and skip compaction (`16_100 < 20_000`).
+            Completion {
+                items: vec![assistant("turn two done")],
+                usage: Usage {
+                    input_tokens: 5_000,
+                    output_tokens: 100,
+                    total_tokens: 5_100,
+                    ..Usage::default()
+                },
+                response_id: "resp_2".into(),
+                ..Completion::default()
+            },
+        ])),
+    });
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let mut config = settings(dir.path());
+    // Trigger = 0.8 * 25_000 - 0 = 20_000.
+    config.window = 25_000;
+    config.reserved_output_tokens = 0;
+    config.compaction_threshold = 0.8;
+    config.compaction_keep_tokens = 500;
+    config.compaction_keep_messages = 1;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        config,
+        History {
+            active: prior.clone(),
+            originals: prior,
+            ..History::default()
+        },
+        client,
+        host,
+        tx,
+    );
+
+    say(&handle, "small follow-up").await;
+    let first = drain_until(&mut events, idle).await;
+    assert!(!first.iter().any(|e| matches!(e, Event::Compacted(_))));
+
+    // Simulate live config reload disabling `reasoning_text` between turns.
+    replay_off.store(true, Ordering::SeqCst);
+    say(&handle, &"m".repeat(76_000)).await;
+    let second = drain_until(&mut events, idle).await;
+    assert!(
+        second.iter().any(|e| matches!(e, Event::Compacted(_))),
+        "changing reasoning_replay between turns must invalidate stale calibration"
+    );
+    assert!(second.iter().any(|e| assistant_said(e, "turn two done")));
+    handle.kill();
+}
+
+#[tokio::test]
+async fn mid_flight_reasoning_replay_enable_invalidates_stale_calibration() {
+    use river_pilot_harness::compaction::ReasoningReplay;
+    use river_pilot_harness::item::{Reasoning, ReasoningSource, ReasoningTag};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MidFlightEnableClient {
+        reasoning_text: Arc<AtomicBool>,
+        replies: Mutex<VecDeque<Completion>>,
+    }
+
+    impl ResponsesClient for MidFlightEnableClient {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a Request,
+            sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            // Capture the dialect the outgoing request actually serialized with,
+            // then simulate a config edit enabling `reasoning_text` while this
+            // first request is still in flight.
+            let sent_reasoning_text = self.reasoning_text.load(Ordering::SeqCst);
+            let next = self.replies.lock().pop_front().expect("scripted reply");
+            let flag = self.reasoning_text.clone();
+            Box::pin(async move {
+                let _ = sink
+                    .send(StreamEvent::Answered(
+                        river_pilot_harness::Routing::default().with_reasoning_replay(
+                            ReasoningReplay::Chat {
+                                source: ReasoningSource::scope("cfg"),
+                                reasoning_text: sent_reasoning_text,
+                                open_router_model: None,
+                            },
+                        ),
+                    ))
+                    .await;
+                if !sent_reasoning_text {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(next)
+            })
+        }
+
+        fn reasoning_replay(&self, _model: &str) -> ReasoningReplay {
+            ReasoningReplay::Chat {
+                source: ReasoningSource::scope("cfg"),
+                reasoning_text: self.reasoning_text.load(Ordering::SeqCst),
+                open_router_model: None,
+            }
+        }
+    }
+
+    let prior = vec![
+        Item::user_text("first turn"),
+        Item::Reasoning(Reasoning {
+            kind: ReasoningTag::Reasoning,
+            id: "r_midflight".into(),
+            summary: Vec::new(),
+            content: vec![json!({"type": "reasoning_text", "text": "r".repeat(64_000)})],
+            encrypted_content: None,
+            native_step: None,
+            source: Some(ReasoningSource::scope("cfg")),
+        }),
+        assistant("first reply"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    fs_err::write(dir.path().join("ok.txt"), "ok\n").unwrap();
+    let client = Arc::new(MidFlightEnableClient {
+        reasoning_text: Arc::new(AtomicBool::new(false)),
+        replies: Mutex::new(VecDeque::from([
+            // Call 1 was sent with `reasoning_text = false` (small provider usage),
+            // and config flipped `reasoning_text = true` before Call 1 completed.
+            Completion {
+                items: vec![call("c1", "read_file", json!({"path": "ok.txt"}))],
+                usage: Usage {
+                    input_tokens: 2_800,
+                    output_tokens: 200,
+                    total_tokens: 3_000,
+                    ..Usage::default()
+                },
+                response_id: "resp_1".into(),
+                ..Completion::default()
+            },
+            // Call 2 will now send the 64 KB (~16k tokens) reasoning + fixed overhead,
+            // exceeding the 16k trigger. Without tracking the completed call's actual
+            // replay policy, Call 1's 3k usage would mask the 16k reasoning and skip compaction.
+            Completion {
+                items: vec![assistant("compacted before second call")],
+                usage: Usage {
+                    input_tokens: 2_500,
+                    output_tokens: 100,
+                    total_tokens: 2_600,
+                    ..Usage::default()
+                },
+                response_id: "resp_2".into(),
+                ..Completion::default()
+            },
+        ])),
+    });
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let mut config = settings(dir.path());
+    // Trigger = 0.8 * 20_000 - 0 = 16_000.
+    config.window = 20_000;
+    config.reserved_output_tokens = 0;
+    config.compaction_threshold = 0.8;
+    config.compaction_keep_tokens = 500;
+    config.compaction_keep_messages = 1;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        config,
+        History {
+            active: prior.clone(),
+            originals: prior,
+            ..History::default()
+        },
+        client,
+        host,
+        tx,
+    );
+
+    say(&handle, "trigger mid-flight flip").await;
+    let seen = drain_until(&mut events, idle).await;
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::Compacted(_))),
+        "enabling reasoning_text mid-flight must not keep the old request's calibration"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| assistant_said(e, "compacted before second call"))
+    );
+    handle.kill();
+}
+
+#[tokio::test]
+async fn compaction_backoff_invalidates_when_reasoning_replay_changes() {
+    use river_pilot_harness::compaction::ReasoningReplay;
+    use river_pilot_harness::item::{Reasoning, ReasoningSource, ReasoningTag};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ColdThenChatClient {
+        narrowed: AtomicBool,
+        replies: Mutex<VecDeque<Completion>>,
+    }
+
+    impl ResponsesClient for ColdThenChatClient {
+        fn stream<'a>(
+            &'a self,
+            request: &'a Request,
+            sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            let is_summary = request.tools_read_only;
+            let chat_policy = ReasoningReplay::Chat {
+                source: ReasoningSource::scope("gw"),
+                reasoning_text: false,
+                open_router_model: None,
+            };
+            self.narrowed.store(true, Ordering::SeqCst);
+            let next = if is_summary {
+                Completion {
+                    items: vec![assistant("## Task\nSummarized turn 1.")],
+                    usage: Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 50,
+                        total_tokens: 1_050,
+                        ..Usage::default()
+                    },
+                    response_id: "resp_summary".into(),
+                    ..Completion::default()
+                }
+            } else {
+                self.replies.lock().pop_front().expect("scripted reply")
+            };
+            Box::pin(async move {
+                let _ = sink
+                    .send(StreamEvent::Answered(
+                        river_pilot_harness::Routing::default().with_reasoning_replay(chat_policy),
+                    ))
+                    .await;
+                Ok(next)
+            })
+        }
+
+        fn reasoning_replay(&self, _model: &str) -> ReasoningReplay {
+            if self.narrowed.load(Ordering::SeqCst) {
+                ReasoningReplay::Chat {
+                    source: ReasoningSource::scope("gw"),
+                    reasoning_text: false,
+                    open_router_model: None,
+                }
+            } else {
+                ReasoningReplay::All
+            }
+        }
+    }
+
+    // Turn 0 (already seen) has 80 KB (~20k tokens) of reasoning that counts under
+    // cold-start `All` and becomes 0 once the client narrows to Chat (`reasoning_text = false`).
+    let prior = vec![
+        Item::user_text("old turn"),
+        Item::Reasoning(Reasoning {
+            kind: ReasoningTag::Reasoning,
+            id: "r_stuck".into(),
+            summary: Vec::new(),
+            content: vec![json!({"type": "reasoning_text", "text": "r".repeat(80_000)})],
+            encrypted_content: None,
+            native_step: None,
+            source: Some(ReasoningSource::scope("gw")),
+        }),
+        assistant("old reply"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    fs_err::write(dir.path().join("more.txt"), "y".repeat(4_000)).unwrap();
+    let client = Arc::new(ColdThenChatClient {
+        narrowed: AtomicBool::new(false),
+        replies: Mutex::new(VecDeque::from([
+            // Call 1 runs after local compaction #1 (measured under `All` with
+            // `compacted_head_tokens ~= 20_050`) left Turn 1's unseen ~16k-token
+            // user message above the 16k trigger (`compaction_left_us_over_trigger = true`).
+            // Call 1 narrows to Chat (`reasoning_text = false`) and dispatches a tool
+            // whose output pushes context further over trigger.
+            Completion {
+                items: vec![call("c1", "read_file", json!({"path": "more.txt"}))],
+                usage: Usage {
+                    input_tokens: 17_000,
+                    output_tokens: 200,
+                    total_tokens: 17_200,
+                    ..Usage::default()
+                },
+                response_id: "resp_1".into(),
+                ..Completion::default()
+            },
+            Completion {
+                items: vec![assistant("second compaction ran")],
+                usage: Usage {
+                    input_tokens: 2_000,
+                    output_tokens: 100,
+                    total_tokens: 2_100,
+                    ..Usage::default()
+                },
+                response_id: "resp_2".into(),
+                ..Completion::default()
+            },
+        ])),
+    });
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let mut config = settings(dir.path());
+    // Trigger = 0.8 * 20_000 - 0 = 16_000 (effective_span / 10 = 2_000).
+    // Before Call 2, `head_tokens` under Chat is ~17_000 (Turn 0's 80k reasoning is 0),
+    // which is < old `compacted_head_tokens` (~20_050) + 2_000. Without tagging
+    // `compacted_head_tokens` with its replay policy, backoff would suppress compaction #2.
+    config.window = 20_000;
+    config.reserved_output_tokens = 0;
+    config.compaction_threshold = 0.8;
+    config.compaction_keep_tokens = 200;
+    config.compaction_keep_messages = 1;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        config,
+        History {
+            active: prior.clone(),
+            originals: prior,
+            ..History::default()
+        },
+        client,
+        host,
+        tx,
+    );
+
+    say(&handle, &"m".repeat(64_000)).await;
+    let seen = drain_until(&mut events, idle).await;
+    let compactions = seen
+        .iter()
+        .filter(|e| matches!(e, Event::Compacted(_)))
+        .count();
+    assert!(
+        compactions >= 2,
+        "changing reasoning_replay after a stuck compaction must invalidate backoff (got {compactions} compaction(s))"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| assistant_said(e, "second compaction ran"))
+    );
+    handle.kill();
+}
+
+#[tokio::test]
+async fn underestimated_context_limit_compacts_and_recovers_across_replay_change() {
+    use river_pilot_harness::compaction::ReasoningReplay;
+    use river_pilot_harness::item::{Reasoning, ReasoningSource, ReasoningTag};
+    use river_pilot_harness::responses::RequestError;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct RejectThenFlipClient {
+        reasoning_text: Arc<AtomicBool>,
+        normal_calls: AtomicUsize,
+        summary_calls: AtomicUsize,
+    }
+
+    impl ResponsesClient for RejectThenFlipClient {
+        fn stream<'a>(
+            &'a self,
+            request: &'a Request,
+            sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            if request.tools_read_only {
+                self.summary_calls.fetch_add(1, Ordering::SeqCst);
+                // Flip `reasoning_text` from false -> true while the RejectedCall
+                // model-summary compaction is in flight.
+                self.reasoning_text.store(true, Ordering::SeqCst);
+                let replay = self.reasoning_replay(&request.model);
+                return Box::pin(async move {
+                    let _ = sink
+                        .send(StreamEvent::Answered(
+                            river_pilot_harness::Routing::default().with_reasoning_replay(replay),
+                        ))
+                        .await;
+                    Ok(Completion {
+                        items: vec![assistant("## Task\nCompacted summary.")],
+                        usage: Usage {
+                            input_tokens: 1_500,
+                            output_tokens: 40,
+                            total_tokens: 1_540,
+                            ..Usage::default()
+                        },
+                        response_id: "resp_summary".into(),
+                        ..Completion::default()
+                    })
+                });
+            }
+            let call_num = self.normal_calls.fetch_add(1, Ordering::SeqCst);
+            if call_num == 0 {
+                // Simulate a provider rejecting an underestimated request with ContextLimit.
+                return Box::pin(async move {
+                    Err(RequestError::ContextLimit("context_length_exceeded".into()).into())
+                });
+            }
+            let replay = self.reasoning_replay(&request.model);
+            let reply = if call_num == 1 {
+                "recovered cleanly"
+            } else {
+                "next turn healthy"
+            };
+            Box::pin(async move {
+                let _ = sink
+                    .send(StreamEvent::Answered(
+                        river_pilot_harness::Routing::default().with_reasoning_replay(replay),
+                    ))
+                    .await;
+                Ok(Completion {
+                    items: vec![assistant(reply)],
+                    usage: Usage {
+                        input_tokens: 11_000,
+                        output_tokens: 50,
+                        total_tokens: 11_050,
+                        ..Usage::default()
+                    },
+                    response_id: format!("resp_{call_num}"),
+                    ..Completion::default()
+                })
+            })
+        }
+
+        fn reasoning_replay(&self, _model: &str) -> ReasoningReplay {
+            ReasoningReplay::Chat {
+                source: ReasoningSource::scope("cfg"),
+                reasoning_text: self.reasoning_text.load(Ordering::SeqCst),
+                open_router_model: None,
+            }
+        }
+    }
+
+    // Turn 0 has ~13.5k tokens of text (so compaction requires Summary::Model, not local
+    // clearing, while fixed ~3.9k + ~13.5k = ~17.4k stays below the 24k trigger).
+    // Turn 1 stays in the preserved tail and carries 72 KB (~18k tokens) of reasoning
+    // that is 0 under `reasoning_text = false` and ~18k once `reasoning_text` flips to
+    // `true` during the compaction summary call.
+    // Call 1 goes out without proactive compaction and hits ContextLimit.
+    // Without `RejectedCall::replay`, `apply_compaction` would measure `after` under
+    // `reasoning_text = true` (~22k >= ~17.4k `rejected.tokens`), reject the compaction
+    // as a no-op, and fail the user's turn.
+    let prior = vec![
+        Item::user_text("u".repeat(26_000)),
+        assistant(&"a".repeat(14_000)),
+        Item::user_text("recent turn ".repeat(350)),
+        Item::Reasoning(Reasoning {
+            kind: ReasoningTag::Reasoning,
+            id: "r_tail".into(),
+            summary: Vec::new(),
+            content: vec![json!({"type": "reasoning_text", "text": "r".repeat(72_000)})],
+            encrypted_content: None,
+            native_step: None,
+            source: Some(ReasoningSource::scope("cfg")),
+        }),
+        assistant("recent answer"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(RejectThenFlipClient {
+        reasoning_text: Arc::new(AtomicBool::new(false)),
+        normal_calls: AtomicUsize::new(0),
+        summary_calls: AtomicUsize::new(0),
+    });
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let mut config = settings(dir.path());
+    // Trigger = 0.8 * 30_000 - 0 = 24_000, target = 12_000.
+    config.window = 30_000;
+    config.reserved_output_tokens = 0;
+    config.compaction_threshold = 0.8;
+    config.compaction_keep_tokens = 200;
+    config.compaction_keep_messages = 1;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        config,
+        History {
+            active: prior.clone(),
+            originals: prior,
+            ..History::default()
+        },
+        client.clone(),
+        host,
+        tx,
+    );
+
+    say(&handle, "please continue").await;
+    let seen = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(seen.last(), Some(Event::Status(Status::Idle))),
+        "ContextLimit after underestimate must recover without failing turn: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::Compacted(_))),
+        "RejectedCall recovery must compact and apply under RejectedCall::replay"
+    );
+    assert!(seen.iter().any(|e| assistant_said(e, "recovered cleanly")));
+    assert_eq!(client.summary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.normal_calls.load(Ordering::SeqCst), 2);
+
+    // Follow-up turn stays calibrated under the new `reasoning_text = true` policy.
+    say(&handle, "one more").await;
+    let follow_up = drain_until(&mut events, idle).await;
+    assert!(matches!(
+        follow_up.last(),
+        Some(Event::Status(Status::Idle))
+    ));
+    assert!(
+        follow_up
+            .iter()
+            .any(|e| assistant_said(e, "next turn healthy"))
+    );
+    handle.kill();
+}

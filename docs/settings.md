@@ -40,6 +40,7 @@ after a rollback.
 | `status-bar.toml` | Which widgets the status bar shows, and where ([Appearance](appearance.md#status-bar-widgets)) |
 | `web-links.toml` | Whether a web link you open goes to your default browser instead of a browser tab ([Web links](#web-links)) |
 | `review-effort.toml` | The reasoning effort of reviewer threads ([Reviewer threads](agents.md#the-reviewer-model)) |
+| `decision.toml` | The optional decision model that may approve routine requests ([Decision model](#decision-model)) |
 | `memory.toml`, `memory-agent.toml` | Agent memory ([Memory](memory.md)) |
 | `http.toml` | Set `http1Only = true` to force HTTP/1.1 behind a proxy that breaks HTTP/2 ([Providers](providers.md#model-gateway-outages)) |
 | `themes/` | Your own themes, read on the machine the window runs on ([Appearance](appearance.md#your-own-theme)) |
@@ -81,6 +82,48 @@ there makes shell calls fail with a clear error.
 confineShell = true
 denyNetwork = false
 ```
+
+## Decision model
+
+**Settings → Agent → Model → Decision model** and **Settings → Agent →
+Permissions → Let the decision model approve routine requests** configure an
+optional one-shot model that may approve requests which would otherwise wait
+for you. It is off by default: nothing is read or sent until you choose a
+model and turn approval decisions on. The choice is `decision.toml` beside
+`config.toml`:
+
+```toml
+model = "ollama/qwen3:8b"   # any listed <provider>/<model>, remote or local
+approvals = true
+```
+
+`model` is a listed `<provider>/<model>` reference, including a local server
+such as Ollama or LM Studio and remote providers you signed in to; a model
+that is no longer listed leaves it off, never another model. The host that
+runs a thread uses its own `decision.toml`, as it does for its other settings.
+
+The decision model only sees requests that would otherwise ask you: turn
+**File edits** or **Shell commands** to **Ask first** under Permissions. It
+may allow only the rules a user may already allow for a thread — file edits,
+shell commands and simulator app actions — and only inside the running turn
+of a local, unpublished thread that is not an external-team or shared-daemon
+turn. Restricted edits, sharing, actions outside the workspace, sensitive
+reads, remote spawns, human-only confirmations and requests outside a turn
+always wait for you. It can answer `allow` or leave the approval to you; it
+never declines, never grants a rule for a whole thread and never changes the
+Permissions policy. A missing model, an unavailable credential, a timeout, an
+error, a malformed answer, a stop, or a setting turned off mid-decision all
+leave the pending approval for you. A broken `config.toml` closes it along
+with the rest of the settings.
+
+An allowed request resolves its card with **Approved by decision model** and
+records a local `decision_model` journal entry naming the rule, the tool and
+the model's short reason; the request text is not copied into the journal.
+What the request sends to the model is listed in [Privacy](privacy.md#what-leaves-your-machine).
+
+The setting applies to every thread on this host, whatever project its
+workspace holds; a project such as BlossomClient needs no change or
+integration of its own.
 
 ## Preventing sleep
 

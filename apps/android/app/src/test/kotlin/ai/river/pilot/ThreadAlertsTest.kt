@@ -27,6 +27,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.job.JobScheduler
 import android.content.Intent
+import android.net.Uri
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.LockSupport
@@ -40,10 +41,12 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -324,6 +327,64 @@ class ThreadAlertsTest {
         ShadowLooper.idleMainLooper()
         assertNull(model.route)
         assertEquals(count, calls.count { it == "snapshot" })
+    }
+
+    @Test
+    @Config(application = RiverPilotApplication::class)
+    fun aRealNotificationLeavesSampleAndStillUsesTheVerifiedTicket() {
+        val pilot = app as RiverPilotApplication
+        pilot.modelOverride = model
+        model.alerts.choose(true)
+        refresh(row)
+        refresh(waiting)
+        val tap = shadowOf(notes.single().notification.contentIntent).savedIntent
+        model.start()
+        val controller =
+            Robolectric.buildActivity(
+                    MainActivity::class.java,
+                    Intent(Intent.ACTION_VIEW, Uri.parse(SampleMode.LINK)),
+                )
+                .create()
+        try {
+            assertTrue(pilot.model.isSample)
+            val firstSample = pilot.model
+            controller.newIntent(Intent(tap).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY))
+            assertSame(firstSample, pilot.model)
+            controller.newIntent(Intent("ai.river.pilot.OPEN_THREAD.unknown"))
+            assertSame(firstSample, pilot.model)
+            assertNull(model.route)
+            controller.newIntent(tap)
+            settle { model.route == ThreadKey(pair.hostId, row.id) }
+            assertNull(pilot.sampleMode.model)
+            assertSame(model, pilot.model)
+            // Replaying the consumed ticket cannot redirect a new sample session.
+            model.back()
+            pilot.sampleMode.enter()
+            val freshSample = pilot.model
+            val draft = freshSample.messageDrafts.editor(null)
+            draft.enter()
+            settle { draft.ready }
+            draft.text = "Keep this unsent sample draft"
+            controller.newIntent(tap)
+            assertSame(freshSample, pilot.model)
+            assertTrue(draft.hasUnsentContent)
+            assertNull(model.route)
+            // The original notification can also be replayed by activity recreation.
+            val state = android.os.Bundle()
+            controller.saveInstanceState(state)
+            val restored = Robolectric.buildActivity(MainActivity::class.java, tap).create(state)
+            try {
+                assertSame(freshSample, pilot.model)
+                assertTrue(draft.hasUnsentContent)
+            } finally {
+                restored.destroy()
+            }
+            draft.leave()
+        } finally {
+            pilot.sampleMode.leave()
+            controller.destroy()
+            pilot.modelOverride = null
+        }
     }
 
     @Test

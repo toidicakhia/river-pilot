@@ -119,7 +119,7 @@ fn content_block(part: &Content) -> Option<Value> {
     }
 }
 
-fn thinking_block(reasoning: &Reasoning) -> Option<Value> {
+pub(crate) fn thinking_block(reasoning: &Reasoning) -> Option<Value> {
     if reasoning.source() != ReasoningSource::Anthropic {
         return None;
     }
@@ -1144,7 +1144,10 @@ impl MessagesClient {
         let (response, sent_at) = (sent.response, sent.sent_at);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
-            .with_attempt(sent_at, auth_resends);
+            .with_attempt(sent_at, auth_resends)
+            .with_reasoning_replay(
+                self.reasoning_replay(body["model"].as_str().unwrap_or_default()),
+            );
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut diagnostics = StreamDiagnostics::new("messages", self.endpoint(), body, &response);
         let mut stream = response.bytes_stream();
@@ -1950,6 +1953,10 @@ impl ResponsesClient for MessagesClient {
             };
             result
         })
+    }
+
+    fn reasoning_replay(&self, _model: &str) -> crate::compaction::ReasoningReplay {
+        crate::compaction::ReasoningReplay::Messages
     }
 }
 

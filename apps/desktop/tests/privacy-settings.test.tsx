@@ -142,6 +142,10 @@ it('lists phones where data goes and what pairing keeps on this machine', async 
   await show(defaultConfig);
   const flows = [...container.querySelectorAll('.privacy-flows dt')].map((dt) => dt.textContent);
   expect(flows).toContain('Phones');
+  expect(flows).toContain('Decision model');
+  expect(container.querySelector('.privacy-flows')!.textContent).toContain(
+    'answers allow or asks you',
+  );
   const phones = () =>
     [...container.querySelectorAll('.privacy-flows dt')].find((dt) => dt.textContent === 'Phones')!
       .nextElementSibling!.textContent;

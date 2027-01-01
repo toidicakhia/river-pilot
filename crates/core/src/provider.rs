@@ -306,7 +306,7 @@ impl Provider {
     }
 
     /// Whether any owner has a dialect of its own here (`owner_dialect`).
-    fn has_owner_dialects(&self) -> bool {
+    pub(crate) fn has_owner_dialects(&self) -> bool {
         !self.owner_dialects.is_empty()
             || self
                 .preset_provider()

@@ -377,8 +377,11 @@ class ReleaseModeTests(unittest.TestCase):
         android = yaml.safe_load((WORKFLOWS / "river-pilot-android.yml").read_text())
         release_job = android["jobs"]["release"]
         self.assertEqual(release_job["environment"], "mobile-release")
-        self.assertEqual(release_job["if"], "needs.test.outputs.release == 'release'")
-        self.assertEqual(release_job["needs"], ["test", "native", "apk"])
+        assert release_job["if"] == (
+            "needs.test.outputs.release == 'release' || "
+            "(needs.options.outputs.mode == 'play' && github.ref == 'refs/heads/main')"
+        )
+        assert release_job["needs"] == ["options", "test", "native", "apk"]
         self.assertEqual(
             release_job["concurrency"],
             {"group": "river-pilot-android-release", "cancel-in-progress": False},
@@ -391,6 +394,13 @@ class ReleaseModeTests(unittest.TestCase):
         self.assertLess(names.index("Decode the signing keystore"), names.index("Build and sign"))
         self.assertLess(names.index("Build and sign"), names.index("Publish"))
         self.assertEqual(by_name["Remove the signing keystore"]["if"], "always()")
+        # A signed Play artifact must never advance the public GitHub release.
+        for name in ("Publish", "Attest build provenance"):
+            assert by_name[name]["if"] == "needs.options.outputs.mode != 'play'"
+        assert (
+            by_name["Upload the Google Play bundle"]["if"]
+            == "needs.options.outputs.mode == 'play'"
+        )
         self.assertEqual(
             by_name["Build and sign"]["env"]["RIVER_PILOT_RUST_LIBRARIES"],
             "${{ runner.temp }}/rust-libraries",
@@ -653,6 +663,68 @@ class ScriptModeTests(unittest.TestCase):
             if has_shebang and mode != "100755":
                 not_executable.append(path)
         self.assertEqual(not_executable, [])
+
+
+class DispatchOptionsTests(unittest.TestCase):
+    def test_each_dispatch_combination_and_ref(self):
+        workflow = yaml.safe_load((WORKFLOWS / "river-pilot-android.yml").read_text())
+        script = workflow["jobs"]["options"]["steps"][0]["run"]
+        for event, main, release, play, snippet, certificate in itertools.product(
+            ("push", "workflow_dispatch"),
+            (False, True),
+            (False, True),
+            (False, True),
+            (False, True),
+            (False, True),
+        ):
+            with (
+                self.subTest(
+                    event=event,
+                    main=main,
+                    release=release,
+                    play=play,
+                    snippet=snippet,
+                    certificate=certificate,
+                ),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                output = Path(directory) / "output"
+                env = {
+                    "PATH": os.environ["PATH"],
+                    "EVENT": event,
+                    "GITHUB_REF": "refs/heads/main"
+                    if main
+                    else "refs/tags/release-test",
+                    "RELEASE": str(release).lower(),
+                    "PLAY_BUNDLE": str(play).lower(),
+                    "OWNERSHIP_SNIPPET": "SYNTHETIC_REGISTRATION_SNIPPET"
+                    if snippet
+                    else "",
+                    "OWNERSHIP_CERTIFICATE": "ab" * 32 if certificate else "",
+                    "GITHUB_OUTPUT": str(output),
+                }
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                invalid = event == "workflow_dispatch" and (
+                    snippet != certificate
+                    or (snippet and (release or play))
+                    or (play and release)
+                    or ((snippet or play) and not main)
+                )
+                if invalid:
+                    assert result.returncode != 0
+                    assert not output.exists()
+                else:
+                    mode = "app"
+                    if event == "workflow_dispatch":
+                        mode = "ownership" if snippet else "play" if play else "app"
+                    assert result.returncode == 0, result.stderr
+                    assert output.read_text().strip() == f"mode={mode}"
 
 
 if __name__ == "__main__":

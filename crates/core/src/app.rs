@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -517,11 +517,19 @@ impl Core {
                 }
             }));
         }
+        let mut share_sign_ins = HashMap::new();
         for (account, rev) in core.state.sign_ins.source_revisions() {
             core.state
                 .catalog
                 .seed_source_revision(&crate::providers::session_scope_key(&account), rev);
+            if let Ok(session) = core.state.sign_ins.get(&account) {
+                share_sign_ins.insert(
+                    account,
+                    (session.epoch(), crate::providers::Account::ready(&session)),
+                );
+            }
         }
+        let share_sign_ins = Mutex::new(share_sign_ins);
         let notifier = core.events.clone();
         let linked = core.state.linked_sign_ins.clone();
         let invalidate_limits = crate::provider_limits::phone::invalidator(&core);
@@ -552,10 +560,24 @@ impl Core {
                     if withdraw {
                         crate::errors::withdraw_account(&core, account);
                     }
+                    let sign_in_changed = {
+                        let mut seen = share_sign_ins.lock();
+                        match seen.get(account).copied() {
+                            Some((prev_epoch, _)) if sign_in < prev_epoch => false,
+                            prev => {
+                                let now = (sign_in, ready);
+                                seen.insert(account.to_owned(), now);
+                                prev != Some(now)
+                            }
+                        }
+                    };
                     if ready {
                         let shares_core = core.clone();
                         core.runtime().spawn(async move {
-                            crate::artifact_shares::notify_providers_changed(&shares_core);
+                            crate::artifact_shares::notify_providers_changed_with_revoke_wake(
+                                &shares_core,
+                                sign_in_changed,
+                            );
                         });
                     }
                     if core

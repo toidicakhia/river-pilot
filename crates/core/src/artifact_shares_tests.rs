@@ -14043,3 +14043,544 @@ async fn a_linked_computer_asks_first_and_the_owner_checks() -> Result<()> {
     hub.state.agent.shutdown();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_epoch_ready_notification_recovers_paused_live_sync_without_waking_in_flight_revoke()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let prov = MockShareProvider::new("live-and-revoke", "Live & Revoke");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+    core.state.shares.set_live_sync_retry_timing_for_test(
+        vec![Duration::from_millis(5)],
+        Duration::from_millis(5),
+    );
+    let tid = create_thread(&core, "Same-epoch recovery", ws.path())?;
+
+    // 1. Create a brief share, edit the brief before enabling live-sync, and enable live-sync
+    //    while the provider requires sign-in so exactly one reconcile task drives it into
+    //    `live_sync_paused` (avoiding a lingering post-`share_create` reconcile racing the edit).
+    let brief_id = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Live Brief", "summary": "S", "text": "v1" }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let live_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "live-and-revoke",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+            })),
+        },
+    )
+    .await?;
+    let live_id = live_share["share"]["id"].as_str().unwrap().to_owned();
+
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({ "id": brief_id, "revision": 1, "text": "v2 while paused" })),
+        },
+    )
+    .await?;
+    *prov.status.lock() = ShareProviderStatus::SignInRequired {
+        account: "acct".into(),
+        label: "Live & Revoke".into(),
+    };
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_set_live_sync".into(),
+            input: Some(json!({ "id": live_id, "liveSync": true })),
+        },
+    )
+    .await?;
+    let mut paused = false;
+    for _ in 0..200 {
+        let listed = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+            },
+        )
+        .await?;
+        if listed["shares"][0]["liveSyncError"].as_str().is_some() {
+            paused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(paused, "live-sync share must pause after retries exhaust");
+
+    // 2. Create a second share sitting in an active 60s `live_sync_retries` backoff (also using
+    //    `share_set_live_sync` after the edit so only a single reconcile task runs and no
+    //    post-`share_create` reconcile can later cancel the scheduled retry once `Ready`).
+    //    Set this up before starting the 2s revoke backoff window so Step 3 runs immediately.
+    *prov.status.lock() = ShareProviderStatus::Ready;
+    let retry_brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Retrying Brief", "summary": "S", "text": "b1" }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let retry_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "live-and-revoke",
+                "targetKind": "brief",
+                "targetRef": retry_brief,
+            })),
+        },
+    )
+    .await?;
+    let retry_id = retry_share["share"]["id"].as_str().unwrap().to_owned();
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({ "id": retry_brief, "revision": 1, "text": "b2 retrying" })),
+        },
+    )
+    .await?;
+    core.state
+        .shares
+        .set_live_sync_retry_timing_for_test(vec![Duration::from_secs(60)], Duration::from_secs(1));
+    *prov.status.lock() = ShareProviderStatus::SignInRequired {
+        account: "acct".into(),
+        label: "Live & Revoke".into(),
+    };
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_set_live_sync".into(),
+            input: Some(json!({ "id": retry_id, "liveSync": true })),
+        },
+    )
+    .await?;
+    // Wait for `sync_live_share_attempt` to observe `SignInRequired` and enter the 60s retry sleep.
+    for _ in 0..200 {
+        if core.state.shares.has_live_sync_retry_for_test(&retry_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        core.state.shares.has_live_sync_retry_for_test(&retry_id),
+        "retrying live-sync share must enter active backoff before same-epoch notification"
+    );
+
+    // 2b. Create a third share, start a failing revoke worker, and wait until it is in backoff.
+    *prov.status.lock() = ShareProviderStatus::Ready;
+    let rev_brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Revoke Brief", "summary": "S", "text": "r1" }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rev_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "live-and-revoke",
+                "targetKind": "brief",
+                "targetRef": rev_brief,
+            })),
+        },
+    )
+    .await?;
+    let rev_id = rev_share["share"]["id"].as_str().unwrap().to_owned();
+    prov.set_fail_revoke(true);
+    let pending = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": rev_id })),
+        },
+    )
+    .await?;
+    assert_eq!(pending["share"]["state"], "pending_revoke");
+    // Wait past attempt #2 (0.25s + 1s = 1.25s) so the worker is sleeping in its 2s backoff window.
+    for _ in 0..500 {
+        if prov.revoke_calls().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(prov.revoke_calls().len() >= 3);
+    let revokes_before = prov.revoke_calls().len();
+    assert_eq!(
+        get_share(&core.state.store.lock(), &live_id)?
+            .unwrap()
+            .revision,
+        1,
+        "paused live-sync share must remain at revision 1 until same-epoch notification"
+    );
+
+    // 3. Same-epoch ready notification (`wake_in_flight_revokes = false`) must STILL recover
+    //    the paused live-sync share immediately while NOT waking the backed-off revoke worker
+    //    or cancelling the active 60s live-sync retry backoff!
+    crate::artifact_shares::notify_providers_changed_with_revoke_wake(&core, false);
+    let mut recovered = false;
+    for _ in 0..100 {
+        if get_share(&core.state.store.lock(), &live_id)?
+            .unwrap()
+            .revision
+            == 2
+        {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        recovered,
+        "same-epoch ready notification must still recover paused live-sync shares"
+    );
+    let after = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+        },
+    )
+    .await?;
+    assert_eq!(after["shares"][0].get("liveSyncError"), None);
+    assert_eq!(
+        prov.revoke_calls().len(),
+        revokes_before,
+        "same-epoch ready notification must not wake an already backed-off in-flight revoke"
+    );
+    assert!(
+        core.state.shares.has_live_sync_retry_for_test(&retry_id),
+        "same-epoch ready notification must keep active live-sync retry scheduled"
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &retry_id)?
+            .unwrap()
+            .revision,
+        1,
+        "same-epoch ready notification must not cancel an active live-sync retry backoff"
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_revokes_chain_downcast_and_state_cleanup() -> Result<()> {
+    #[derive(Debug)]
+    struct OuterRevokeError(crate::artifact_shares::Stalled);
+    impl std::fmt::Display for OuterRevokeError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("outer revoke wrapper")
+        }
+    }
+    impl std::error::Error for OuterRevokeError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    // Confirm `OuterRevokeError` exercises the `err.chain()` fallback rather than direct downcast.
+    let probe_err = anyhow::Error::new(OuterRevokeError(crate::artifact_shares::Stalled(
+        "Sign in with the creator account.",
+    )));
+    assert!(
+        probe_err
+            .downcast_ref::<crate::artifact_shares::Stalled>()
+            .is_none()
+    );
+    assert!(
+        probe_err
+            .chain()
+            .find_map(|c| c.downcast_ref::<crate::artifact_shares::Stalled>())
+            .is_some()
+    );
+
+    struct WrappedStallProvider {
+        fail: AtomicBool,
+    }
+    impl ShareProvider for WrappedStallProvider {
+        fn id(&self) -> &str {
+            "wrapped-stall"
+        }
+        fn label(&self) -> &str {
+            "Wrapped Stall"
+        }
+        fn default_audience_kind(&self) -> ShareAudienceKind {
+            ShareAudienceKind::Org
+        }
+        fn audience_label(&self, _: ShareAudienceKind, _: &[String]) -> String {
+            "Org".into()
+        }
+        fn capabilities(&self) -> ShareCapabilities {
+            ShareCapabilities {
+                browser_url: true,
+                auth_gated: true,
+                live_updates: false,
+                offline_durable: true,
+                supports_email_acl: false,
+            }
+        }
+        fn status<'a>(&'a self, _: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+            Box::pin(async { ShareProviderStatus::Ready })
+        }
+        fn publish<'a>(
+            &'a self,
+            _: &'a Core,
+            req: ShareUpload,
+        ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+            Box::pin(async move {
+                Ok(ShareRemoteResult {
+                    remote_id: format!("rem-{}", req.share_id),
+                    url: format!("https://shares.example.test/{}", req.share_id),
+                    revision: Some(req.revision),
+                    audience_label: None,
+                })
+            })
+        }
+        fn update<'a>(
+            &'a self,
+            _: &'a Core,
+            _: ShareUpload,
+        ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+            Box::pin(async { bail!("unused") })
+        }
+        fn revoke<'a>(&'a self, _: &'a Core, _: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+            let fail = self.fail.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(anyhow::Error::new(OuterRevokeError(
+                        crate::artifact_shares::Stalled("Sign in with the creator account."),
+                    )))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let prov = Arc::new(WrappedStallProvider {
+        fail: AtomicBool::new(true),
+    });
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+    let tid = create_thread(&core, "Stalled Cleanup", ws.path())?;
+    let brief_id = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Stalled Brief", "summary": "S", "text": "hello" }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "wrapped-stall",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Mark `pending_revoke` directly (no detached background worker racing Step 2) and verify
+    //    `OuterRevokeError` -> `Stalled` is discovered via `err.chain()`.
+    crate::artifact_shares::mark_share_pending_revoke(&core, &share_id)?;
+    let outcome_stalled =
+        crate::artifact_shares::execute_remote_revoke_once(&core, &share_id).await?;
+    assert_eq!(
+        outcome_stalled,
+        crate::artifact_shares::RevokeOutcome::RetryableError
+    );
+    let listed_stalled = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "includeRevoked": true })),
+        },
+    )
+    .await?;
+    assert_eq!(listed_stalled["shares"][0]["state"], "pending_revoke");
+    assert_eq!(
+        listed_stalled["shares"][0]["revokeError"],
+        "Sign in with the creator account."
+    );
+
+    // 2. Removing the provider hits the pre-provider `ProviderMissing` early return and clears
+    //    `stalled_revokes` so stale account stall text does not linger in `share_list` or
+    //    `revoke_all_shares`.
+    core.state.shares.set_test_providers(vec![]);
+    let outcome = crate::artifact_shares::execute_remote_revoke_once(&core, &share_id).await?;
+    assert_eq!(
+        outcome,
+        crate::artifact_shares::RevokeOutcome::ProviderMissing("wrapped-stall".into())
+    );
+    let listed_missing = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "includeRevoked": true })),
+        },
+    )
+    .await?;
+    assert_eq!(listed_missing["shares"][0].get("revokeError"), None);
+    let reset_err = crate::artifact_shares::revoke_all_shares(&core)
+        .await
+        .unwrap_err();
+    assert!(
+        !format!("{reset_err:#}").contains("Sign in with the creator account."),
+        "cleared stalled_revokes must not linger in revoke_all_shares: {reset_err:#}"
+    );
+
+    // 3. Re-stall, then forget the removed provider -> `abandoned` clears `stalled_revokes` and
+    //    `to_share_view` never emits `revokeError` for non-`PendingRevoke` rows.
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+    let _ = crate::artifact_shares::execute_remote_revoke_once(&core, &share_id).await?;
+    let listed_restalled = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "includeRevoked": true })),
+        },
+    )
+    .await?;
+    assert_eq!(
+        listed_restalled["shares"][0]["revokeError"],
+        "Sign in with the creator account."
+    );
+    core.state.shares.set_test_providers(vec![]);
+    let forgotten = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_forget_removed_provider".into(),
+            input: Some(json!({ "provider": "wrapped-stall" })),
+        },
+    )
+    .await?;
+    assert_eq!(forgotten["forgotten"], 1);
+    assert_eq!(forgotten["shares"][0]["state"], "abandoned");
+    assert_eq!(forgotten["shares"][0].get("revokeError"), None);
+
+    // 4. Reinstall provider with revoke succeeding -> abandoned recovery transitions to `revoked`,
+    //    and `on_thread_purged` deletes the row cleanly from SQLite.
+    prov.fail.store(false, Ordering::SeqCst);
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+    let _ = recover_pending_revokes(&core).await?;
+    let listed_revoked = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "includeRevoked": true })),
+        },
+    )
+    .await?;
+    assert_eq!(listed_revoked["shares"][0]["state"], "revoked");
+    assert_eq!(listed_revoked["shares"][0].get("revokeError"), None);
+    crate::artifact_shares::on_thread_purged(&core, &tid)?;
+    assert!(
+        get_share(&core.state.store.lock(), &share_id)?.is_none(),
+        "on_thread_purged must delete confirmed revoked share row"
+    );
+
+    // 5. Re-stalled share transitioned directly to `revoked` in SQLite clears `stalled_revokes` on
+    //    the pre-provider `Revoked` early return and never exposes `revokeError` in `share_list`.
+    let brief2 = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Stalled Brief 2", "summary": "S", "text": "hello 2" }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    prov.fail.store(true, Ordering::SeqCst);
+    let created2 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "wrapped-stall",
+                "targetKind": "brief",
+                "targetRef": brief2,
+            })),
+        },
+    )
+    .await?;
+    let share2_id = created2["share"]["id"].as_str().unwrap().to_owned();
+    crate::artifact_shares::mark_share_pending_revoke(&core, &share2_id)?;
+    let _ = crate::artifact_shares::execute_remote_revoke_once(&core, &share2_id).await?;
+    core.state.store.lock().conn.execute(
+        "UPDATE artifact_shares SET state = 'revoked' WHERE id = ?1",
+        [&share2_id],
+    )?;
+    // Even before the early return clears the map, `to_share_view` must hide `revokeError` once
+    // the row is no longer `pending_revoke`.
+    let listed_hidden = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "includeRevoked": true })),
+        },
+    )
+    .await?;
+    assert_eq!(listed_hidden["shares"][0]["state"], "revoked");
+    assert_eq!(listed_hidden["shares"][0].get("revokeError"), None);
+    assert_eq!(
+        crate::artifact_shares::execute_remote_revoke_once(&core, &share2_id).await?,
+        crate::artifact_shares::RevokeOutcome::Confirmed
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}

@@ -61,6 +61,13 @@ internal fun notificationSummary(
 
 @Composable
 internal fun ThreadNotificationSettings(model: AppModel) {
+    if (model.isSample) {
+        Text(
+            stringResource(R.string.sample_notifications),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        return
+    }
     val context = LocalContext.current
     val alerts = model.alerts
     var allowed by remember(alerts) { mutableStateOf(alerts.allowed()) }

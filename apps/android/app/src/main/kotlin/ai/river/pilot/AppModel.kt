@@ -155,7 +155,7 @@ internal class DirectPairOffer(val link: String, val host: String) {
  * frames and the store decodes payloads off it.
  */
 class AppModel(
-    private val application: Application,
+    private val application: Context,
     relayClient: RelayTransport? = null,
     /** How each River Pilot is reached; tests stand a protocol fake in for a route. */
     routes: ((RiverPilotAddress) -> DirectRoute)? = null,
@@ -175,8 +175,8 @@ class AppModel(
     },
     /** Platform APK verifier and PackageInstaller wrapper; tests inject a fake. */
     apkInstaller: ApkInstaller = AndroidApkInstaller(application),
-    /** Whether in-app release updates are enabled (false on debug / dev-checkout builds). */
-    updatesSupported: Boolean = !BuildConfig.DEBUG && BuildConfig.VERSION_NAME != "dev",
+    /** Play owns its updates; debug and dev-checkout builds also disable the APK updater. */
+    updatesSupported: Boolean = !BuildConfig.PLAY_DISTRIBUTION && !BuildConfig.DEBUG && BuildConfig.VERSION_NAME != "dev",
     /** Current app version code, injectable for update tests. */
     currentVersionCode: Int = BuildConfig.VERSION_CODE,
     /** Wall clock for update check throttling, injectable for deterministic tests. */
@@ -186,7 +186,11 @@ class AppModel(
     /** Whether eligible proxied computers automatically pair directly in the background. */
     private val autoDirectPair: Boolean = true,
     private val createUsage: (CoroutineScope) -> UsageSink? = { null },
+    /** Present only for the isolated, in-process sample computer. */
+    internal val sampleMode: SampleMode? = null,
 ) {
+    val isSample: Boolean get() = sampleMode != null
+
     internal var usage by mutableStateOf<UsageSink?>(null)
         private set
     private var opened = false
@@ -251,7 +255,7 @@ class AppModel(
             clientFactory = updateClient,
             installer = apkInstaller,
             currentVersionCode = currentVersionCode,
-            updatesSupported = updatesSupported,
+            updatesSupported = updatesSupported && !isSample,
             nowMillis = updateNowMillis,
         )
     private val pairingsStore = PairingPreferences(application)
@@ -528,6 +532,7 @@ class AppModel(
         hostId: String,
         hostName: String? = null,
     ) {
+        sampleMode?.let { it.leaveToPair(); return }
         val cleanName = hostName?.let(::displayPairingName)?.takeIf { it.isNotEmpty() }
         pairingTarget = PairingTarget(hostId, cleanName)
         showSettings = false
@@ -535,6 +540,7 @@ class AppModel(
     }
 
     fun openAddComputer() {
+        sampleMode?.let { it.leaveToPair(); return }
         pairingTarget = null
         showAddComputer = true
     }
@@ -855,7 +861,7 @@ class AppModel(
             !hasPendingRemoval(host.id)
 
     private fun scheduleAutoDirectPair() {
-        if (!autoDirectPair || backgrounded || directPairingHost != null || pairingState is PairingState.Pairing) return
+        if (isSample || !autoDirectPair || backgrounded || directPairingHost != null || pairingState is PairingState.Pairing) return
         val next = store.hosts.value.filter(::canAutoDirectPair).minByOrNull { it.id } ?: return
         connectDirectly(next.id, automatic = true)
     }
@@ -1006,6 +1012,7 @@ class AppModel(
      * computers already connected.
      */
     internal fun pair(link: PairingLink, directTargetHostId: String? = null, fromSettings: Boolean = false) {
+        sampleMode?.let { it.leaveToPair(); return }
         if (directTargetHostId == null) {
             pairingFromSettings = fromSettings
             pauseJob?.cancel()
@@ -1086,6 +1093,7 @@ class AppModel(
      * host state, and tells it via [PendingRemovals]. Other paired computers stay connected.
      */
     fun forget(hostId: String) {
+        sampleMode?.let { it.leave(); return }
         val target = pairings.firstOrNull { it.hostId == hostId } ?: return
         optOutAutoDirectPair(hostId)
         directPairErrors.remove(hostId)
@@ -1396,8 +1404,9 @@ class AppModel(
     fun start() {
         if (started) return
         started = true
-        alerts.foreground()
+        if (!isSample) alerts.foreground()
         store.start()
+        if (isSample) return
         // The socket can open before either the saved sidebar or the host list arrives.
         // Allow the same grace period as the header, once per launch, not per reconnect.
         if (connects) {
@@ -1436,6 +1445,7 @@ class AppModel(
      * `APP_BACKGROUND` firewall. Active pairing attempts awaiting confirmation are left running.
      */
     internal fun backgrounded() {
+        if (isSample) { store.flushCache(); return }
         if (!backgrounded) usage?.backgrounded()
         backgrounded = true
         alerts.background()
@@ -1462,6 +1472,7 @@ class AppModel(
      * probes and resyncs.
      */
     internal fun foregrounded() {
+        if (isSample) return
         // A cold alert refresh shares this model but never starts the process observer.
         if (!opened) {
             opened = true
@@ -1729,6 +1740,8 @@ class AppModel(
         scope.cancel()
     }
 
+    internal suspend fun awaitClosed() { scope.coroutineContext[Job]?.join() }
+
     private companion object {
         const val UNPAIRED_URL = "wss://river-pilot.invalid/client"
         const val ORDERING_HOST = "sidebarOrderingHost"
@@ -1758,10 +1771,11 @@ class RiverPilotApplication : Application() {
     }
     internal val refreshModel: AppModel get() = modelOverride ?: shared.value
     private val lazyModel = lazy { shared.value.also { it.start() } }
+    val sampleMode = SampleMode(this) { modelOverride ?: lazyModel.value }
     internal var modelOverride: AppModel? = null
-    val model: AppModel get() = modelOverride ?: lazyModel.value
+    val model: AppModel get() = sampleMode.model ?: modelOverride ?: lazyModel.value
 
-    /** Returns the live model without instantiating one on a cold BroadcastReceiver wakeup. */
+    /** Real updater callbacks must never reach the sample or instantiate a model on a cold wakeup. */
     internal fun initializedModelOrNull(): AppModel? =
         modelOverride ?: if (lazyModel.isInitialized()) lazyModel.value else null
 

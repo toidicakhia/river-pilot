@@ -4080,13 +4080,16 @@ fn to_share_view(
         record.url
     };
     let status_message = is_unavailable.then(|| "This link is unavailable.".to_owned());
-    let revoke_error = core
-        .state
-        .shares
-        .stalled_revokes
-        .lock()
-        .get(&record.id)
-        .map(ToString::to_string);
+    let revoke_error = if record.state == ShareState::PendingRevoke {
+        core.state
+            .shares
+            .stalled_revokes
+            .lock()
+            .get(&record.id)
+            .map(ToString::to_string)
+    } else {
+        None
+    };
     ShareView {
         id: record.id,
         host: record.host,
@@ -4544,12 +4547,19 @@ pub(crate) async fn execute_remote_revoke_once(
         let store = core.state.store.lock();
         get_share(&store, share_id)?
     }) else {
+        core.state.shares.note_stalled_revoke(share_id, None);
         return Ok(RevokeOutcome::Confirmed);
     };
     if row.state == ShareState::Revoked {
+        if core.state.shares.note_stalled_revoke(share_id, None) {
+            emit_changed(core, row.thread_id.as_deref(), share_id);
+        }
         return Ok(RevokeOutcome::Confirmed);
     }
     if row.state != ShareState::PendingRevoke {
+        if core.state.shares.note_stalled_revoke(share_id, None) {
+            emit_changed(core, row.thread_id.as_deref(), share_id);
+        }
         return Ok(RevokeOutcome::RetryableError);
     }
     let expected_generation = row.revoke_generation;
@@ -4572,6 +4582,9 @@ pub(crate) async fn execute_remote_revoke_once(
     let loaded = providers_with_byo_status(core);
     let found = loaded.providers.iter().find(|p| p.id() == row.provider);
     let Some(provider) = found.cloned() else {
+        if core.state.shares.note_stalled_revoke(share_id, None) {
+            emit_changed(core, row.thread_id.as_deref(), share_id);
+        }
         if loaded.is_unavailable(&row.provider) {
             core.state.shares.parked_revokes.lock().remove(&row.id);
             warn!(
@@ -4632,8 +4645,22 @@ pub(crate) async fn execute_remote_revoke_once(
     let stalled = answer
         .as_ref()
         .err()
-        .and_then(|e| e.downcast_ref())
+        .and_then(|e| {
+            e.downcast_ref::<Stalled>()
+                .or_else(|| e.chain().find_map(|cause| cause.downcast_ref::<Stalled>()))
+        })
         .copied();
+    let stalled = match stalled {
+        Some(reason)
+            if get_share(&core.state.reader.lock(), share_id)
+                .ok()
+                .flatten()
+                .is_some_and(|latest| latest.state == ShareState::PendingRevoke) =>
+        {
+            Some(reason)
+        }
+        _ => None,
+    };
     if core.state.shares.note_stalled_revoke(share_id, stalled) {
         emit_changed(core, row.thread_id.as_deref(), share_id);
     }
@@ -5151,6 +5178,7 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                     .grace_monotonic_deadlines
                     .lock()
                     .remove(&row.id);
+                core.state.shares.note_stalled_revoke(&row.id, None);
                 emit_changed(core, row.thread_id.as_deref(), &row.id);
             }
         }
@@ -5183,17 +5211,23 @@ pub(crate) fn on_thread_purged(core: &Core, thread_id: &str) -> Result<()> {
     if removable_ids.is_empty() {
         return Ok(());
     }
-    let mut store = core.state.store.lock();
-    store.atomically("purge_artifact_shares", |store| {
-        for id in &removable_ids {
-            store.conn.execute(
-                "DELETE FROM artifact_shares WHERE id = ?1 AND state = 'revoked' AND upload_in_flight = 0",
-                [id],
-            )?;
-        }
-        crate::store::sync_flag_schema_version_conn(&store.conn)?;
-        Ok(())
-    })
+    {
+        let mut store = core.state.store.lock();
+        store.atomically("purge_artifact_shares", |store| {
+            for id in &removable_ids {
+                store.conn.execute(
+                    "DELETE FROM artifact_shares WHERE id = ?1 AND state = 'revoked' AND upload_in_flight = 0",
+                    [id],
+                )?;
+            }
+            crate::store::sync_flag_schema_version_conn(&store.conn)?;
+            Ok(())
+        })?;
+    }
+    for id in &removable_ids {
+        core.state.shares.note_stalled_revoke(id, None);
+    }
+    Ok(())
 }
 
 /// Whether this host holds any unrevoked or in-flight shares (excluding
@@ -5848,6 +5882,7 @@ fn settle_uncertain_upload_error(
             s.stop_watcher(&base.id);
             s.grace_monotonic_deadlines.lock().remove(&base.id);
             s.parked_revokes.lock().remove(&base.id);
+            s.note_stalled_revoke(&base.id, None);
             emit_changed(core, base.thread_id.as_deref(), &base.id);
             info!(
                 share_id = %base.id,
@@ -5861,6 +5896,7 @@ fn settle_uncertain_upload_error(
             s.stop_watcher(&base.id);
             s.grace_monotonic_deadlines.lock().remove(&base.id);
             s.parked_revokes.lock().remove(&base.id);
+            s.note_stalled_revoke(&base.id, None);
             emit_changed(core, base.thread_id.as_deref(), &base.id);
             Ok(true)
         }
@@ -6026,24 +6062,36 @@ fn schedule_live_sync_retry(
 /// shares (preserving `WATCHER_UNAVAILABLE_REASON` if arming still fails), and
 /// reconciles retrying/paused live-sync shares.
 pub fn notify_providers_changed(core: &Core) {
+    notify_providers_changed_with_revoke_wake(core, true);
+}
+
+/// Same as [`notify_providers_changed`], but only wakes backoff-sleeping or
+/// parked revoke/live-sync retry workers when `wake_in_flight_revokes` is
+/// `true` (a real sign-in epoch/readiness change or provider config edit,
+/// rather than a same-epoch token renewal triggered by a `401` during a revoke
+/// or update attempt). Every `"ready"` notification still recovers paused
+/// live-sync shares and kicks pending moderation polls.
+pub(crate) fn notify_providers_changed_with_revoke_wake(core: &Core, wake_in_flight_revokes: bool) {
     if core.state.agent.shutting_down() || is_history_deletion_fenced(core) {
         return;
     }
-    // Mark in-flight revoke workers dirty before reading/clearing `parked_revokes`.
-    // Workers insert into `parked_revokes` first and then inspect `dirty` before
-    // leaving `in_flight_revokes`, so this opposite order guarantees no provider
-    // change can slip between parking and worker exit.
-    for state in core.state.shares.in_flight_revokes.lock().values_mut() {
-        state.dirty = true;
-        state.wake.notify_one();
-    }
-    let had_parked = {
+    let had_parked = if wake_in_flight_revokes {
+        // Mark in-flight revoke workers dirty before reading/clearing `parked_revokes`.
+        // Workers insert into `parked_revokes` first and then inspect `dirty` before
+        // leaving `in_flight_revokes`, so this opposite order guarantees no provider
+        // change can slip between parking and worker exit.
+        for state in core.state.shares.in_flight_revokes.lock().values_mut() {
+            state.dirty = true;
+            state.wake.notify_one();
+        }
         let mut parked = core.state.shares.parked_revokes.lock();
         let non_empty = !parked.is_empty();
         parked.clear();
         non_empty
+    } else {
+        false
     };
-    let retry_ids: Vec<String> = {
+    let retry_ids: Vec<String> = if wake_in_flight_revokes {
         let mut retries = core.state.shares.live_sync_retries.lock();
         retries
             .drain()
@@ -6052,6 +6100,8 @@ pub fn notify_providers_changed(core: &Core) {
                 id
             })
             .collect()
+    } else {
+        Vec::new()
     };
     let (provider_paused_ids, watcher_paused_ids): (Vec<String>, Vec<String>) = {
         let mut paused = core.state.shares.live_sync_paused.lock();
@@ -8820,6 +8870,8 @@ pub(crate) async fn refresh_share_status_once(core: &Core, share_id: &str) -> Re
         if !settled {
             core.state.shares.stop_watcher(share_id);
             spawn_moderation_poller(core, share_id.to_owned());
+        } else {
+            core.state.shares.note_stalled_revoke(share_id, None);
         }
         emit_changed(core, tid.as_deref(), share_id);
     }
@@ -9419,6 +9471,7 @@ pub(crate) async fn share_forget_removed_provider_workflow(
             .lock()
             .remove(&row.id);
         core.state.shares.parked_revokes.lock().remove(&row.id);
+        core.state.shares.note_stalled_revoke(&row.id, None);
         emit_changed(core, row.thread_id.as_deref(), &row.id);
     }
 

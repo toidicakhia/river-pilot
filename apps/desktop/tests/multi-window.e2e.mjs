@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import console from 'node:console';
 import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -55,14 +56,46 @@ async function within(label, work) {
   return work();
 }
 
-const loaded = () =>
-  browser.waitUntil(
-    () =>
-      browser.execute(
-        () => window.performance.getEntriesByName('river-pilot-startup-committed').length > 0,
-      ),
-    { timeout: 20_000, timeoutMsg: 'The window did not load' },
-  );
+async function loaded() {
+  const started = Date.now();
+  let observation = { state: 'not started' };
+  try {
+    await browser.waitUntil(
+      async () => {
+        observation = { state: 'reading title', elapsedMs: Date.now() - started };
+        try {
+          // getTitle reads in one native evaluation. execute stores its result
+          // in the document, so an initial navigation can discard that result.
+          const title = await browser.getTitle();
+          observation = { state: 'title returned', title, elapsedMs: Date.now() - started };
+          if (!title) return false;
+          observation = { state: 'executing', title, elapsedMs: Date.now() - started };
+          const committed = await browser.execute(
+            () => window.performance.getEntriesByName('river-pilot-startup-committed').length > 0,
+          );
+          observation = { state: 'returned', committed, elapsedMs: Date.now() - started };
+          return committed;
+        } catch (error) {
+          observation = {
+            state: 'rejected',
+            operation: observation.state,
+            error: String(error),
+            elapsedMs: Date.now() - started,
+          };
+          throw error;
+        }
+      },
+      { timeout: 20_000, timeoutMsg: 'The window did not load' },
+    );
+  } catch (error) {
+    // Preserve the failure while distinguishing a false readiness result from
+    // a WebDriver command that never answered. afterTest captures the window.
+    console.log(
+      `Window startup wait: ${JSON.stringify({ elapsedMs: Date.now() - started, observation })}`,
+    );
+    throw error;
+  }
+}
 
 const shows = (id) =>
   browser.waitUntil(

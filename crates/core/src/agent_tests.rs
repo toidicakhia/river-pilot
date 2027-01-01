@@ -811,6 +811,7 @@ pub(crate) fn gateway_routing() -> river_pilot_harness::Routing {
         reasoning_included: Some(true),
         sent_at: None,
         auth_resends: 0,
+        reasoning_replay: None,
     }
 }
 

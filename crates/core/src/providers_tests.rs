@@ -10580,3 +10580,521 @@ async fn listing_prefers_search_tool_survives_client_for_rebuilds_and_signed_out
     assert!(!unauthed.dialect.prefers_search_tool);
     Ok(())
 }
+
+#[tokio::test]
+async fn routed_client_reasoning_replay_tracks_wire_api_dialect_owners_and_config_edits()
+-> Result<()> {
+    use river_pilot_harness::{
+        compaction::ReasoningReplay, dialect::Dialect, item::ReasoningSource,
+    };
+
+    let mut chat_off = Provider::new(
+        "deepseek",
+        Api::Chat,
+        "http://127.0.0.1:9",
+        Credential::None,
+    );
+    chat_off.models.fixed = vec!["deepseek-flash".into()];
+
+    let mut chat_on = Provider::new("chat-on", Api::Chat, "http://127.0.0.1:9", Credential::None);
+    chat_on.dialect.reasoning_text = true;
+    chat_on.dialect.reasoning_scope = "custom-scope".into();
+    chat_on.models.fixed = vec!["reasoner".into()];
+
+    let mut responses = Provider::new(
+        "resp",
+        Api::Responses,
+        "http://127.0.0.1:9",
+        Credential::None,
+    );
+    responses.models.fixed = vec!["gpt-x".into()];
+
+    let mut messages = Provider::new(
+        "claude",
+        Api::Messages,
+        "http://127.0.0.1:9",
+        Credential::None,
+    );
+    messages.models.fixed = vec!["claude-x".into()];
+
+    let mut interactions = Provider::new(
+        "gemini",
+        Api::Interactions,
+        "http://127.0.0.1:9",
+        Credential::None,
+    );
+    interactions.models.fixed = vec!["gemini-x".into()];
+
+    let mut openrouter = crate::provider::preset("openrouter")
+        .expect("openrouter preset")
+        .providers[0]
+        .clone();
+    openrouter.credential = Credential::None;
+
+    let mut gateway = Provider::new("gw", Api::Chat, "http://127.0.0.1:9", Credential::None);
+    gateway.owner_dialects.insert(
+        "acme".into(),
+        Dialect {
+            reasoning_text: true,
+            ..Dialect::default()
+        },
+    );
+
+    let mut config = config_with(vec![
+        chat_off,
+        chat_on,
+        responses,
+        messages,
+        interactions,
+        openrouter,
+        gateway.clone(),
+    ]);
+    config.models.insert(
+        "openrouter/vendor/m1".into(),
+        ModelInfo {
+            context_windows: vec![200_000, 1_000_000],
+            windows: BTreeMap::from([(
+                "1000000".into(),
+                crate::config::WindowOverride {
+                    header: None,
+                    model_id: Some("vendor/m1:extended".into()),
+                },
+            )]),
+        },
+    );
+    let (_root, core) = core_with(config, None);
+    let client = RoutedClient::new(core.clone());
+
+    // Pre-first-call (`cached == None`) resolution across all 4 wire APIs.
+    assert_eq!(
+        client.reasoning_replay("deepseek/deepseek-flash"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("deepseek"),
+            reasoning_text: false,
+            open_router_model: None,
+        }
+    );
+    assert_eq!(
+        client.reasoning_replay("chat-on/reasoner"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("custom-scope"),
+            reasoning_text: true,
+            open_router_model: None,
+        }
+    );
+    assert_eq!(
+        client.reasoning_replay("resp/gpt-x"),
+        ReasoningReplay::Responses {
+            source: ReasoningSource::scope("resp"),
+            reasoning_text: false,
+        }
+    );
+    assert_eq!(
+        client.reasoning_replay("claude/claude-x"),
+        ReasoningReplay::Messages
+    );
+    assert_eq!(
+        client.reasoning_replay("gemini/gemini-x"),
+        ReasoningReplay::Interactions
+    );
+
+    // OpenRouter preset resolves effective wire model including WindowOverride::model_id.
+    assert_eq!(
+        client.reasoning_replay("openrouter/vendor/m1"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("openrouter"),
+            reasoning_text: false,
+            open_router_model: Some("vendor/m1".into()),
+        }
+    );
+    let long_client = RoutedClient::new(core.clone()).with_window(1_000_000);
+    assert_eq!(
+        long_client.reasoning_replay("openrouter/vendor/m1"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("openrouter"),
+            reasoning_text: false,
+            open_router_model: Some("vendor/m1:extended".into()),
+        }
+    );
+
+    // Multi-owner provider falls back conservatively to All until owner listing is cached,
+    // then resolves the owner's exact dialect without blocking on network.
+    assert_eq!(client.reasoning_replay("gw/owned"), ReasoningReplay::All);
+    {
+        let slot = Arc::new(Slot::default());
+        *slot.cached.write() = Some(CachedModels {
+            loaded: Instant::now(),
+            models: vec![ModelEntry {
+                id: "owned".into(),
+                owned_by: Some("acme".into()),
+                ..ModelEntry::default()
+            }],
+        });
+        let key = core.state.catalog.listing_key(&gateway);
+        core.state.catalog.listings.lock().insert(key, slot);
+    }
+    assert_eq!(
+        client.reasoning_replay("gw/owned"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("gw:acme"),
+            reasoning_text: true,
+            open_router_model: None,
+        }
+    );
+
+    // Bare model IDs resolve from fixed lists without being shadowed by uncached later
+    // listings, and fall back to All when an earlier listed provider is uncached.
+    assert_eq!(
+        client.reasoning_replay("deepseek-flash"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("deepseek"),
+            reasoning_text: false,
+            open_router_model: None,
+        }
+    );
+    assert_eq!(client.reasoning_replay("owned"), ReasoningReplay::All);
+
+    // Populate `cached` via `client_for`, then flip `dialect.reasoning_text` in config
+    // and verify `reasoning_replay` invalidates the stale cached client immediately.
+    let initial_route = route(&core.state, "deepseek/deepseek-flash").await?;
+    let _ = client.client_for(initial_route, "deepseek/deepseek-flash")?;
+    assert_eq!(
+        client.reasoning_replay("deepseek/deepseek-flash"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("deepseek"),
+            reasoning_text: false,
+            open_router_model: None,
+        }
+    );
+    {
+        let mut cfg = core.state.config.lock();
+        cfg.providers
+            .iter_mut()
+            .find(|p| p.id == "deepseek")
+            .unwrap()
+            .dialect
+            .reasoning_text = true;
+    }
+    assert_eq!(
+        client.reasoning_replay("deepseek/deepseek-flash"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("deepseek"),
+            reasoning_text: true,
+            open_router_model: None,
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn routed_client_reasoning_replay_respects_shared_owner_filters_and_readiness() -> Result<()>
+{
+    use river_pilot_harness::{
+        compaction::ReasoningReplay, dialect::Dialect, item::ReasoningSource,
+    };
+
+    // Unready earlier fixed-list provider must not shadow ready later providers.
+    let mut unready = Provider::new(
+        "signed-out-fixed",
+        Api::Responses,
+        "http://127.0.0.1:9",
+        Credential::Session("missing-account".into()),
+    );
+    unready.models.fixed = vec!["claude-sonnet-4-6".into(), "gemini-4-neon".into()];
+
+    // Three providers sharing one listing URL with owner filters, matching the
+    // shipped multi-API preset layout (Responses excludes anthropic/gemini;
+    // Messages keeps anthropic; Interactions keeps gemini).
+    let shared = ModelServer::serving(&[
+        ("gpt-6-astra", "openai"),
+        ("claude-sonnet-4-6", "anthropic"),
+        ("gemini-4-neon", "gemini"),
+    ])
+    .await;
+
+    let shared_models_url = format!("{}/models", shared.base_url);
+    let shared_cred = Credential::Token("shared-key".into());
+
+    let mut gateway_responses = shared.provider("gateway", Api::Responses);
+    gateway_responses.credential = shared_cred.clone();
+    gateway_responses.models.url = Some(shared_models_url.clone());
+    gateway_responses.models.except_owned_by = vec!["anthropic".into(), "gemini".into()];
+    gateway_responses.owner_dialects.insert(
+        "anthropic".into(),
+        Dialect {
+            reasoning_text: true,
+            ..Dialect::default()
+        },
+    );
+
+    let mut gateway_messages = shared.provider("gateway-messages", Api::Messages);
+    gateway_messages.credential = shared_cred.clone();
+    gateway_messages.models.url = Some(shared_models_url.clone());
+    gateway_messages.models.owned_by = vec!["anthropic".into()];
+
+    let mut gateway_interactions = shared.provider("gateway-interactions", Api::Interactions);
+    gateway_interactions.credential = shared_cred;
+    gateway_interactions.models.url = Some(shared_models_url);
+    gateway_interactions.models.owned_by = vec!["gemini".into()];
+
+    let config = config_with(vec![
+        unready,
+        gateway_responses.clone(),
+        gateway_messages.clone(),
+        gateway_interactions.clone(),
+    ]);
+    let (_root, core) = core_with(config, None);
+    let client = RoutedClient::new(core.clone());
+
+    // Before the shared listing is cached, bare model IDs fall back to All.
+    assert_eq!(
+        client.reasoning_replay("claude-sonnet-4-6"),
+        ReasoningReplay::All
+    );
+    assert_eq!(
+        client.reasoning_replay("gemini-4-neon"),
+        ReasoningReplay::All
+    );
+
+    // Populate the shared listing once (all three share the same listing key).
+    core.state.catalog.models(&gateway_responses, false).await?;
+
+    // Bare model IDs select the filtered provider's wire API BEFORE `cached` is set.
+    assert_eq!(
+        client.reasoning_replay("gpt-6-astra"),
+        ReasoningReplay::Responses {
+            source: ReasoningSource::scope("gateway"),
+            reasoning_text: false,
+        }
+    );
+    assert_eq!(
+        client.reasoning_replay("claude-sonnet-4-6"),
+        ReasoningReplay::Messages
+    );
+    assert_eq!(
+        client.reasoning_replay("gemini-4-neon"),
+        ReasoningReplay::Interactions
+    );
+
+    // Populate `cached` for each bare model ID and verify the cached client matches.
+    for (model_id, expected) in [
+        ("claude-sonnet-4-6", ReasoningReplay::Messages),
+        ("gemini-4-neon", ReasoningReplay::Interactions),
+    ] {
+        let r = route(&core.state, model_id).await?;
+        let _ = client.client_for(r, model_id)?;
+        assert_eq!(client.reasoning_replay(model_id), expected);
+    }
+
+    // Explicit `gateway/claude-sonnet-4-6` is excluded by `gateway`'s `except_owned_by`,
+    // so `resolved_owner` must report `Some(None)` rather than the filtered-out `"anthropic"` owner.
+    assert_eq!(
+        core.state
+            .catalog
+            .resolved_owner(&gateway_responses, "claude-sonnet-4-6"),
+        Some(None)
+    );
+    assert_eq!(
+        core.state
+            .catalog
+            .resolved_owner(&gateway_responses, "gpt-6-astra"),
+        Some(Some("openai".to_owned()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn routed_client_reasoning_replay_invalidates_cached_policy_on_owner_or_source_change()
+-> Result<()> {
+    use river_pilot_harness::{
+        compaction::ReasoningReplay, dialect::Dialect, item::ReasoningSource,
+    };
+
+    // Default dialect enables `reasoning_text` while `"acme"` owner dialect disables it,
+    // both sharing the same `reasoning_scope`.
+    let server = ModelServer::serving(&[("m1", "acme")]).await;
+    let mut provider = server.provider("gw", Api::Chat);
+    provider.dialect.reasoning_scope = "shared".into();
+    provider.dialect.reasoning_text = true;
+    provider.owner_dialects.insert(
+        "acme".into(),
+        Dialect {
+            reasoning_scope: "shared".into(),
+            reasoning_text: false,
+            ..Dialect::default()
+        },
+    );
+    provider.owner_dialects.insert(
+        "beta".into(),
+        Dialect {
+            reasoning_scope: "shared".into(),
+            reasoning_text: true,
+            ..Dialect::default()
+        },
+    );
+
+    let (_root, core) = core_with(config_with(vec![provider.clone()]), None);
+    let client = RoutedClient::new(core.clone());
+
+    // Populate listing and cached client under owner `"acme"` (`reasoning_text = false`).
+    let initial_route = route(&core.state, "gw/m1").await?;
+    assert_eq!(initial_route.owned_by.as_deref(), Some("acme"));
+    let _ = client.client_for(initial_route, "gw/m1")?;
+    assert_eq!(
+        client.reasoning_replay("gw/m1"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("shared"),
+            reasoning_text: false,
+            open_router_model: None,
+        }
+    );
+
+    // 1. Refreshing the listing to a new owner (`"beta"`) invalidates the cached replay
+    //    policy immediately before the next request runs.
+    {
+        let slot = core
+            .state
+            .catalog
+            .slot(&provider)
+            .expect("listing slot cached");
+        *slot.cached.write() = Some(CachedModels {
+            loaded: Instant::now(),
+            models: vec![ModelEntry {
+                id: "m1".into(),
+                owned_by: Some("beta".into()),
+                ..ModelEntry::default()
+            }],
+        });
+    }
+    assert_eq!(
+        client.reasoning_replay("gw/m1"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("shared"),
+            reasoning_text: true,
+            open_router_model: None,
+        }
+    );
+
+    // Restore `"acme"` and re-cache `reasoning_text = false`, then switch the provider
+    // from listing to `models.fixed`: `Catalog::route` now resolves `owned_by = None`
+    // (default dialect, `reasoning_text = true`), so the cached `"acme"` policy must
+    // invalidate immediately.
+    {
+        let slot = core
+            .state
+            .catalog
+            .slot(&provider)
+            .expect("listing slot cached");
+        *slot.cached.write() = Some(CachedModels {
+            loaded: Instant::now(),
+            models: vec![ModelEntry {
+                id: "m1".into(),
+                owned_by: Some("acme".into()),
+                ..ModelEntry::default()
+            }],
+        });
+    }
+    let acme_route = route(&core.state, "gw/m1").await?;
+    let _ = client.client_for(acme_route, "gw/m1")?;
+    assert_eq!(
+        client.reasoning_replay("gw/m1"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("shared"),
+            reasoning_text: false,
+            open_router_model: None,
+        }
+    );
+
+    {
+        let mut cfg = core.state.config.lock();
+        let entry = cfg.providers.iter_mut().find(|p| p.id == "gw").unwrap();
+        entry.models.url = None;
+        entry.models.fixed = vec!["m1".into()];
+    }
+    assert_eq!(
+        client.reasoning_replay("gw/m1"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("shared"),
+            reasoning_text: true,
+            open_router_model: None,
+        }
+    );
+    // Confirm actual routing agrees with the updated replay policy.
+    let fixed_route = route(&core.state, "gw/m1").await?;
+    assert_eq!(fixed_route.owned_by, None);
+    assert!(fixed_route.dialect.reasoning_text);
+    Ok(())
+}
+
+#[tokio::test]
+async fn routed_client_reasoning_replay_drops_cached_policy_when_earlier_provider_recovers()
+-> Result<()> {
+    use river_pilot_harness::{compaction::ReasoningReplay, item::ReasoningSource};
+
+    // Earlier listed provider starts unready (signed out); later fixed-list Chat
+    // provider disables `reasoning_text` and gets cached for bare `"shared-model"`.
+    let primary_server = ModelServer::serving(&[("shared-model", "acme")]).await;
+    let mut primary = primary_server.provider("primary", Api::Chat);
+    primary.credential = Credential::Session("primary-acct".into());
+    primary.dialect.reasoning_text = true;
+
+    let mut fallback = Provider::new(
+        "fallback",
+        Api::Chat,
+        "http://127.0.0.1:9",
+        Credential::None,
+    );
+    fallback.models.fixed = vec!["shared-model".into()];
+
+    let (_root, core) = core_with(config_with(vec![primary.clone(), fallback]), None);
+    let client = RoutedClient::new(core.clone());
+
+    // While `primary` is signed out, bare `"shared-model"` routes to and caches `fallback`.
+    let fallback_route = route(&core.state, "shared-model").await?;
+    assert_eq!(fallback_route.provider.id, "fallback");
+    let _ = client.client_for(fallback_route, "shared-model")?;
+    assert_eq!(
+        client.reasoning_replay("shared-model"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("fallback"),
+            reasoning_text: false,
+            open_router_model: None,
+        }
+    );
+
+    // `primary` recovers (becomes ready) before its listing is fetched: priority is
+    // now uncertain, so `reasoning_replay` must not reuse `fallback`'s cached policy.
+    {
+        let mut cfg = core.state.config.lock();
+        cfg.providers
+            .iter_mut()
+            .find(|p| p.id == "primary")
+            .unwrap()
+            .credential = Credential::None;
+    }
+    assert_eq!(
+        client.reasoning_replay("shared-model"),
+        ReasoningReplay::All
+    );
+
+    // Once `primary`'s listing is cached, bare `"shared-model"` resolves to `primary`.
+    let refreshed_primary = core
+        .state
+        .config
+        .lock()
+        .providers
+        .iter()
+        .find(|p| p.id == "primary")
+        .unwrap()
+        .clone();
+    core.state.catalog.models(&refreshed_primary, false).await?;
+    assert_eq!(
+        client.reasoning_replay("shared-model"),
+        ReasoningReplay::Chat {
+            source: ReasoningSource::scope("primary"),
+            reasoning_text: true,
+            open_router_model: None,
+        }
+    );
+    Ok(())
+}

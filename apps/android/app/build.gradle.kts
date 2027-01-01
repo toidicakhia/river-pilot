@@ -60,6 +60,7 @@ android {
         targetSdk = 36
         versionCode = releaseVersionCode ?: 1
         versionName = releaseVersionCode?.toString() ?: "dev"
+        buildConfigField("boolean", "PLAY_DISTRIBUTION", "false")
         buildConfigField("String", "USAGE_TOKEN", "\"\"")
         buildConfigField("String", "PRIVACY_URL", publisherPage("RIVER_PILOT_PRIVACY_URL", "privacy_url.txt"))
         buildConfigField("String", "SUPPORT_URL", publisherPage("RIVER_PILOT_SUPPORT_URL", "support_url.txt"))
@@ -112,6 +113,11 @@ android {
                 }
                 buildConfigField("String", "USAGE_TOKEN", JsonOutput.toJson(token.lowercase()))
             }
+        }
+        create("play") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            buildConfigField("boolean", "PLAY_DISTRIBUTION", "true")
         }
     }
 
@@ -507,8 +513,10 @@ val thirdPartyNotices = tasks.register<ThirdPartyNotices>("thirdPartyNotices") {
 }
 
 androidComponents {
-    beforeVariants(selector().withBuildType("lab")) { variant ->
-        variant.hostTests.getValue(com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE).enable = true
+    beforeVariants { variant ->
+        if (variant.buildType in setOf("lab", "play")) {
+            variant.hostTests.getValue(com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE).enable = true
+        }
     }
     // Permission-dependent platform calls are not linked into the permissionless Lab.
     onVariants { variant ->
@@ -520,12 +528,14 @@ androidComponents {
         if (prebuiltRustLibraries != null) {
             jniLibs.addStaticSourceDirectory(prebuiltRustLibraries)
         } else {
-            val libraries = if (variant.buildType == "release") rustLibrariesRelease else rustLibrariesDebug
+            val libraries = if (variant.buildType in setOf("release", "play")) rustLibrariesRelease else rustLibrariesDebug
             jniLibs.addGeneratedSourceDirectory(libraries, RustLibraries::output)
         }
     }
     // Release builds carry the notices; a debug build from a checkout carries none, and says so.
-    onVariants(selector().withBuildType("release")) { variant ->
-        variant.sources.assets?.addGeneratedSourceDirectory(thirdPartyNotices, ThirdPartyNotices::output)
+    onVariants { variant ->
+        if (variant.buildType in setOf("release", "play")) {
+            variant.sources.assets?.addGeneratedSourceDirectory(thirdPartyNotices, ThirdPartyNotices::output)
+        }
     }
 }

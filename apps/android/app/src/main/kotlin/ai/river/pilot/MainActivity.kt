@@ -15,6 +15,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
@@ -37,8 +38,8 @@ internal fun View.holdStartupSplash(startMillis: Long, cold: Boolean, intent: In
 }
 
 class MainActivity : ComponentActivity() {
-    private val model
-        get() = (application as RiverPilotApplication).model
+    private val pilot get() = application as RiverPilotApplication
+    private val model get() = pilot.model
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val start = SystemClock.uptimeMillis()
@@ -49,12 +50,13 @@ class MainActivity : ComponentActivity() {
         // Only a fresh start follows a pairing link; a restored activity has used it, and comes
         // back to the screens it showed.
         if (savedInstanceState == null) {
-            pairingLink(intent)?.let(model::offer)
+            pairingLink(intent)?.let(pilot.sampleMode::offer)
         } else {
+            if (savedInstanceState.getBoolean("sample")) pilot.sampleMode.enter()
             savedInstanceState.getBundle("navigation")?.let(model::restoreNavigation)
         }
         // A new tap can also restore a task. Consumed tickets never navigate twice.
-        model.alerts.open(intent)
+        openNotification(intent)
         setContent {
             val dark = when (model.appearance) {
                 Appearance.System -> isSystemInDarkTheme()
@@ -71,7 +73,10 @@ class MainActivity : ComponentActivity() {
                 palette = model.palette,
                 pureBlack = model.pureBlack,
                 readingPercent = model.readingPercent,
-            ) { RootScreen(model) }
+            ) {
+                // Real sessions keep saveable UI keys across process death; each sample reset is fresh.
+                key(model.takeIf { it.isSample }) { RootScreen(model, pilot.sampleMode) }
+            }
         }
     }
 
@@ -86,13 +91,21 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putBoolean("sample", model.isSample)
         outState.putBundle("navigation", model.saveNavigation())
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        pairingLink(intent)?.let(pilot.sampleMode::offer)
+        openNotification(intent)
+    }
+
+    private fun openNotification(intent: Intent) {
+        if (model.isSample && isThreadAlertIntent(intent) && pilot.refreshModel.alerts.canOpen(intent)) {
+            pilot.sampleMode.leave()
+        }
         model.alerts.open(intent)
-        pairingLink(intent)?.let(model::offer)
     }
 
     // A slow computer must not redirect the user after they start doing something else.

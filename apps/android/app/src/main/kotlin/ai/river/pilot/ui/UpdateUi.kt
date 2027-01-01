@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppUpdateController
+import ai.river.pilot.BuildConfig
 import ai.river.pilot.R
 import ai.river.pilot.kit.UpdateState
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
  */
 @Composable
 internal fun UpdateBanner(updates: AppUpdateController) {
+    if (BuildConfig.PLAY_DISTRIBUTION) return
     val state by updates.state.collectAsStateWithLifecycle()
     val dismissed = updates.dismissedVersionCode
     if (!updates.shouldShowBanner(state, dismissed)) return
@@ -270,6 +272,7 @@ internal fun UpdateBannerContent(
 /** Update controls placed beside Version inside Settings. */
 @Composable
 internal fun UpdatesSettingsRows(updates: AppUpdateController) {
+    if (BuildConfig.PLAY_DISTRIBUTION) return
     val state by updates.state.collectAsStateWithLifecycle()
     UpdatesSettingsContent(
         state = state,

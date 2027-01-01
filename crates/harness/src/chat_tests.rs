@@ -1226,3 +1226,47 @@ async fn a_service_refusal_is_final_for_any_provider() {
     assert_eq!(error.to_string(), "Not on the list (not_allowed)");
     assert_eq!(server.bodies.lock().len(), 1);
 }
+
+#[tokio::test]
+async fn preview_text_sends_one_toolless_bounded_request_without_cache() {
+    let reply = sse(&[json!({
+        "id": "chatcmpl-preview",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "{\"decision\":\"allow\",\"reason\":\"Runs tests\"}"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+    })]);
+    let (endpoint, server) = serve(vec![(StatusCode::OK, reply)]).await;
+    let dialect = Dialect {
+        chat_cache_key: true,
+        ..Dialect::default()
+    };
+    let client = ChatClient::new(endpoint, RetryPolicy::default())
+        .unwrap()
+        .with_dialect(dialect);
+    let text = client
+        .preview_text(
+            "local-a",
+            "Instructions here.",
+            "Payload here.".into(),
+            Some("low"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some("{\"decision\":\"allow\",\"reason\":\"Runs tests\"}")
+    );
+    let bodies = server.bodies.lock();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert_eq!(body["model"], "local-a");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["max_tokens"], 768);
+    assert_eq!(body["prompt_cache_key"], Value::Null);
+    assert!(body.get("tools").is_none());
+    assert_eq!(body["reasoning_effort"], "low");
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "Instructions here.");
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert_eq!(body["messages"][1]["content"], "Payload here.");
+}

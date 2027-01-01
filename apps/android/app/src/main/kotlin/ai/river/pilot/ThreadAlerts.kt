@@ -42,6 +42,11 @@ import kotlinx.serialization.json.put
 
 internal const val THREAD_ALERT_CHANNEL = "thread-alerts"
 private const val OPEN = "ai.river.pilot.OPEN_THREAD."
+
+/** Routes alert taps back to the real model; open() still validates its private ticket. */
+internal fun isThreadAlertIntent(intent: Intent?): Boolean =
+    intent?.action?.startsWith(OPEN) == true
+
 private const val ENABLED = "enabled"
 private const val MAX_BASELINE_PAGES = 4
 private const val NEEDS_YOU = "needsYou"
@@ -247,6 +252,7 @@ internal class ThreadAlerts(
     private var checking: Job? = null
 
     fun allowed(): Boolean {
+        if (model.isSample) return false
         val service = manager ?: return false
         return (Build.VERSION.SDK_INT < 33 ||
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
@@ -257,6 +263,7 @@ internal class ThreadAlerts(
     }
 
     fun choose(on: Boolean) {
+        if (model.isSample) return
         if (on && (!model.connects || !allowed())) return
         enabled = on
         if (on) {
@@ -530,59 +537,65 @@ internal class ThreadAlerts(
         opening = null
     }
 
-    /** MainActivity is exported. Never accept a host or thread supplied by the caller. */
-    fun open(intent: Intent?) {
-        cancelOpening()
-        val action = intent?.action?.takeIf { it.startsWith(OPEN) } ?: return
+    /** Read-only check before leaving a sample; open() alone consumes the validated ticket. */
+    fun canOpen(intent: Intent?): Boolean = ticket(intent) != null
+
+    private fun ticket(intent: Intent?): Pair<DirectPairing, String>? {
+        val action = intent?.action?.takeIf { it.startsWith(OPEN) } ?: return null
         if (
             !enabled ||
                 !allowed() ||
                 intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         )
-            return
+            return null
         val token = action.removePrefix(OPEN)
-        for (pair in model.pairings) {
-            val tokens = tickets(pair)
-            val id = tokens.entries.firstOrNull { it.value == token }?.key ?: continue
-            prefs.edit { putString("tickets:${pair.identity}", (tokens - id).toJson().toString()) }
-            val tab = model.selectedTab
-            val route = model.currentRoute
-            val settings = model.showSettings
-            val adding = model.showAddComputer
-            val pr = model.selectedPR
-            opening =
-                scope.launch {
-                    val store = model.store
-                    store.resync(pair.hostId)
-                    val hosts =
-                        withTimeoutOrNull(15_000) {
-                            store.hosts.first { rows ->
-                                rows.any { it.id == pair.hostId && it.hasCurrentSnapshot }
-                            }
-                        } ?: return@launch
-                    if (
-                        model.selectedTab != tab ||
-                            model.currentRoute != route ||
-                            model.showSettings != settings ||
-                            model.showAddComputer != adding ||
-                            model.selectedPR != pr
-                    )
-                        return@launch
-                    val owner = hosts.first { it.id == pair.hostId }
-                    if (
-                        enabled &&
-                            allowed() &&
-                            model.pairingFor(pair.hostId)?.device == pair.device &&
-                            !store.isDeleted(id) &&
-                            owner.snapshot?.threads?.any {
-                                it.id == id && it.placement != Placement.Retired
-                            } == true
-                    ) {
-                        model.openFromNotification(ThreadKey(pair.hostId, id))
-                    }
-                }
-            return
+        return model.pairings.firstNotNullOfOrNull { pair ->
+            tickets(pair).entries.firstOrNull { it.value == token }?.key?.let { pair to it }
         }
+    }
+
+    /** MainActivity is exported. Never accept a host or thread supplied by the caller. */
+    fun open(intent: Intent?) {
+        cancelOpening()
+        val (pair, id) = ticket(intent) ?: return
+        val tokens = tickets(pair)
+        prefs.edit { putString("tickets:${pair.identity}", (tokens - id).toJson().toString()) }
+        val tab = model.selectedTab
+        val route = model.currentRoute
+        val settings = model.showSettings
+        val adding = model.showAddComputer
+        val pr = model.selectedPR
+        opening =
+            scope.launch {
+                val store = model.store
+                store.resync(pair.hostId)
+                val hosts =
+                    withTimeoutOrNull(15_000) {
+                        store.hosts.first { rows ->
+                            rows.any { it.id == pair.hostId && it.hasCurrentSnapshot }
+                        }
+                    } ?: return@launch
+                if (
+                    model.selectedTab != tab ||
+                        model.currentRoute != route ||
+                        model.showSettings != settings ||
+                        model.showAddComputer != adding ||
+                        model.selectedPR != pr
+                )
+                    return@launch
+                val owner = hosts.first { it.id == pair.hostId }
+                if (
+                    enabled &&
+                        allowed() &&
+                        model.pairingFor(pair.hostId)?.device == pair.device &&
+                        !store.isDeleted(id) &&
+                        owner.snapshot?.threads?.any {
+                            it.id == id && it.placement != Placement.Retired
+                        } == true
+                ) {
+                    model.openFromNotification(ThreadKey(pair.hostId, id))
+                }
+            }
     }
 }
 

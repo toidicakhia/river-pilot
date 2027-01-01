@@ -284,6 +284,21 @@ export const config = {
           ? await invoke('snapshot').catch((error) => `unavailable: ${String(error)}`)
           : 'no tauri';
         return {
+          document: {
+            readyState: document.readyState,
+            location: location.href,
+            visibility: document.visibilityState,
+            focused: document.hasFocus(),
+          },
+          window: {
+            supplied: window.__RIVER_PILOT_WINDOW__ ?? null,
+            tauri: window.__TAURI_INTERNALS__?.metadata ?? null,
+          },
+          performanceMarks: performance.getEntriesByType('mark').map((entry) => ({
+            name: entry.name,
+            startTime: entry.startTime,
+            duration: entry.duration,
+          })),
           attach: invoke ? await ask('attach') : 'no tauri',
           hosts: invoke ? await ask('hosts') : 'no tauri',
           errors: window.__riverPilotErrors ?? [],

@@ -74,6 +74,9 @@ pub mod cursor_import;
 pub mod daily;
 #[cfg(all(test, unix))]
 mod daily_tests;
+mod decision;
+#[cfg(test)]
+mod decision_tests;
 pub mod delegation;
 #[cfg(test)]
 mod delegation_tests;
@@ -238,6 +241,7 @@ pub mod nudge;
 #[cfg(test)]
 mod nudge_tests;
 pub mod oauth;
+mod one_shot;
 pub mod open_files;
 #[cfg(test)]
 mod open_files_tests;

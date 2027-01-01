@@ -396,17 +396,11 @@ pub(crate) fn input_items(items: &[Item], dialect: &Dialect, web_search: bool) -
                 return Some(json!(Item::user_text(output.late_text(call))));
             }
             if let Item::Reasoning(reasoning) = item {
-                if reasoning.source() != dialect.reasoning_source() {
-                    return None;
-                }
-                let mut value = json!(reasoning);
-                let object = value.as_object_mut().unwrap();
-                object.remove("source");
-                object.remove("native_step");
-                if !dialect.reasoning_text {
-                    object.remove("content");
-                }
-                return Some(value);
+                return replayed_reasoning(
+                    reasoning,
+                    &dialect.reasoning_source(),
+                    dialect.reasoning_text,
+                );
             }
             let mut value = json!(item);
             if matches!(item, Item::Message(_) | Item::FunctionCall(_))
@@ -686,6 +680,11 @@ pub struct Routing {
     /// never serialized here.
     #[serde(skip)]
     pub auth_resends: u32,
+    /// Reasoning-replay policy the winning HTTP attempt actually serialized
+    /// with. Carried transiently on `StreamEvent::Answered` for calibration;
+    /// never serialized here.
+    #[serde(skip)]
+    pub reasoning_replay: Option<crate::compaction::ReasoningReplay>,
 }
 
 impl Routing {
@@ -729,6 +728,7 @@ impl Routing {
             reasoning_included: Some(headers.contains_key("x-reasoning-included")),
             sent_at: None,
             auth_resends: 0,
+            reasoning_replay: None,
         }
     }
 
@@ -739,6 +739,11 @@ impl Routing {
     pub fn with_attempt(mut self, sent_at: SystemTime, auth_resends: u32) -> Self {
         self.sent_at = Some(sent_at);
         self.auth_resends = auth_resends;
+        self
+    }
+
+    pub fn with_reasoning_replay(mut self, replay: crate::compaction::ReasoningReplay) -> Self {
+        self.reasoning_replay = Some(replay);
         self
     }
 }
@@ -791,6 +796,32 @@ pub trait ResponsesClient: Send + Sync {
     fn omits_tools_on_read_only(&self, _model: &str) -> bool {
         false
     }
+
+    /// How this client replays `Item::Reasoning` for `model`, so context
+    /// breakdowns and compaction estimates count only reasoning sent back.
+    fn reasoning_replay(&self, _model: &str) -> crate::compaction::ReasoningReplay {
+        crate::compaction::ReasoningReplay::All
+    }
+}
+
+/// The Responses wire payload for `reasoning` under `source` and
+/// `reasoning_text`, or `None` when the item is not sent back.
+pub(crate) fn replayed_reasoning(
+    reasoning: &crate::item::Reasoning,
+    source: &ReasoningSource,
+    reasoning_text: bool,
+) -> Option<Value> {
+    if reasoning.source() != *source {
+        return None;
+    }
+    let mut value = json!(reasoning);
+    let object = value.as_object_mut().unwrap();
+    object.remove("source");
+    object.remove("native_step");
+    if !reasoning_text {
+        object.remove("content");
+    }
+    Some(value)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2865,7 +2896,10 @@ impl HttpClient {
         let (response, sent_at) = (sent.response, sent.sent_at);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
-            .with_attempt(sent_at, auth_resends);
+            .with_attempt(sent_at, auth_resends)
+            .with_reasoning_replay(
+                self.reasoning_replay(body["model"].as_str().unwrap_or_default()),
+            );
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut diagnostics = StreamDiagnostics::new("responses", self.endpoint(), body, &response);
         let mut body = response.bytes_stream();
@@ -3442,6 +3476,13 @@ impl ResponsesClient for HttpClient {
                 }
             }
         })
+    }
+
+    fn reasoning_replay(&self, _model: &str) -> crate::compaction::ReasoningReplay {
+        crate::compaction::ReasoningReplay::Responses {
+            source: self.dialect.reasoning_source(),
+            reasoning_text: self.dialect.reasoning_text,
+        }
     }
 }
 
@@ -4303,6 +4344,10 @@ mod tests {
                 reasoning_included: Some(false),
                 sent_at: None,
                 auth_resends: 0,
+                reasoning_replay: Some(crate::compaction::ReasoningReplay::Responses {
+                    source: ReasoningSource::scope(ReasoningSource::LEGACY_SCOPE),
+                    reasoning_text: false,
+                }),
             }]
         );
     }

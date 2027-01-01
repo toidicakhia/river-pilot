@@ -4,6 +4,7 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.AppRoute
 import ai.river.pilot.AppTab
 import ai.river.pilot.R
+import ai.river.pilot.SampleMode
 import ai.river.pilot.kit.ConnectionNotice
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardSearch
@@ -48,6 +49,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -100,6 +102,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -243,15 +247,26 @@ internal fun ReportScreen(model: AppModel, screen: Screen) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RootScreen(model: AppModel) {
+fun RootScreen(model: AppModel, sampleMode: SampleMode? = model.sampleMode) {
+    val uris = if (model.isSample) SampleUris else LocalUriHandler.current
+    CompositionLocalProvider(LocalUriHandler provides uris) { RootContent(model, sampleMode) }
+}
+
+private object SampleUris : UriHandler {
+    override fun openUri(uri: String) = Unit
+}
+
+@Composable
+private fun RootContent(model: AppModel, sampleMode: SampleMode?) {
     val picturePicker = rememberPicturePicker()
     if (!model.connects) {
         ReportScreen(model, Screen.Pairing)
-        PairingScreen(model)
+        PairingScreen(model, initialPage = if (model.showAddComputer) PairingPage.Computer else null, sampleMode = sampleMode)
     } else {
         val sheets = remember { mutableIntStateOf(0) }
         CompositionLocalProvider(LocalSheetCount provides sheets, LocalPicturePicker provides picturePicker) {
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().then(if (model.isSample) Modifier.statusBarsPadding() else Modifier)) {
+                if (model.isSample && sampleMode != null) SampleBanner(sampleMode)
                 // The Add computer wizard has its own progress UI.
                 val pairing = !model.showAddComputer && model.pairingState !is AppModel.PairingState.Idle
                 val overSheet = pairing && sheets.intValue > 0
@@ -263,6 +278,19 @@ fun RootScreen(model: AppModel) {
     }
     // A new link must be confirmed above the current destination, never behind it.
     model.offeredLink?.let { link -> OfferedLinkDialog(model, link) }
+}
+
+@Composable
+private fun SampleBanner(sample: SampleMode) {
+    Row(
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.secondaryContainer).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.sample_label), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+        TextButton(onClick = sample::reset, modifier = Modifier.testTag("sample-reset")) { Text(stringResource(R.string.sample_reset)) }
+        TextButton(onClick = sample::leave, modifier = Modifier.testTag("sample-exit")) { Text(stringResource(R.string.sample_exit)) }
+        TextButton(onClick = sample::leaveToPair, modifier = Modifier.testTag("sample-connect")) { Text(stringResource(R.string.sample_connect)) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

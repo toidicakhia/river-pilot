@@ -76,9 +76,107 @@ impl Budget {
     }
 }
 
+/// How the active wire API and dialect replay `Item::Reasoning` in outgoing
+/// requests, so context breakdowns and compaction estimates count only the
+/// reasoning bytes actually sent back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReasoningReplay {
+    /// Conservative default when no client wire API is known: counts every
+    /// reasoning item's native step or serialized JSON.
+    #[default]
+    All,
+    /// OpenAI Responses API: replays reasoning of `source`, stripping
+    /// `content` unless `reasoning_text` is set.
+    Responses {
+        source: ReasoningSource,
+        reasoning_text: bool,
+    },
+    /// OpenAI Chat Completions API: replays reasoning of `source` only when
+    /// `open_router_model` matches `native_step["model"]`, or when
+    /// `reasoning_text` is set; otherwise sends no reasoning back.
+    Chat {
+        source: ReasoningSource,
+        reasoning_text: bool,
+        open_router_model: Option<String>,
+    },
+    /// Anthropic Messages API: replays signed `ReasoningSource::Anthropic`
+    /// thinking and redacted thinking blocks only.
+    Messages,
+    /// Google Gemini Interactions API: replays signed
+    /// `ReasoningSource::Gemini` thoughts only.
+    Interactions,
+}
+
+fn json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
+    serde_json::to_string(value)
+        .map(|text| text.len() as u64)
+        .unwrap_or(0)
+        .div_ceil(4)
+}
+
+impl ReasoningReplay {
+    fn estimate_reasoning(&self, item: &Item, reasoning: &crate::item::Reasoning) -> u64 {
+        match self {
+            Self::All => reasoning
+                .native_step
+                .as_ref()
+                .map_or_else(|| json_tokens(item), json_tokens),
+            Self::Responses {
+                source,
+                reasoning_text,
+            } => crate::responses::replayed_reasoning(reasoning, source, *reasoning_text)
+                .map_or(0, |value| json_tokens(&value)),
+            Self::Chat {
+                source,
+                reasoning_text,
+                open_router_model,
+            } => match crate::chat::replayed_reasoning(
+                reasoning,
+                source,
+                *reasoning_text,
+                open_router_model.as_deref(),
+            ) {
+                Some(crate::chat::ReplayedReasoning::OpenRouterDetails(details))
+                    if !details.is_empty() =>
+                {
+                    json_tokens(details)
+                }
+                Some(
+                    crate::chat::ReplayedReasoning::OpenRouterText(text)
+                    | crate::chat::ReplayedReasoning::Text(text),
+                ) if !text.is_empty() => json_tokens(&text),
+                _ => 0,
+            },
+            Self::Messages => {
+                crate::messages::thinking_block(reasoning).map_or(0, |block| json_tokens(&block))
+            }
+            Self::Interactions => {
+                crate::interactions::thought_step(reasoning).map_or(0, |step| json_tokens(&step))
+            }
+        }
+    }
+
+    fn replays_encrypted_reasoning(&self, reasoning: &crate::item::Reasoning) -> bool {
+        match self {
+            Self::All => true,
+            Self::Responses { source, .. } => reasoning.source() == *source,
+            Self::Chat { .. } | Self::Messages | Self::Interactions => false,
+        }
+    }
+}
+
 /// Estimates text at four serialized bytes per token and charges a fixed 4,096
 /// tokens per input image. Native replay payloads take precedence.
 pub fn estimate_tokens(item: &Item) -> u64 {
+    estimate_tokens_for(item, &ReasoningReplay::All)
+}
+
+/// Like [`estimate_tokens`], counting `Item::Reasoning` only to the extent
+/// `replay` sends it back on the wire.
+pub fn estimate_tokens_for(item: &Item, replay: &ReasoningReplay) -> u64 {
+    if let Item::Reasoning(reasoning) = item {
+        return replay.estimate_reasoning(item, reasoning);
+    }
     if let Item::Message(message) = item
         && message.native_step.is_none()
     {
@@ -101,25 +199,26 @@ pub fn estimate_tokens(item: &Item) -> u64 {
                 native_step: None,
                 id: message.id.clone(),
             };
-            return estimate_tokens(&Item::Message(text)) + images * 4_096;
+            return estimate_tokens_for(&Item::Message(text), replay) + images * 4_096;
         }
     }
     let native = match item {
         Item::Message(message) => message.native_step.as_ref(),
-        Item::Reasoning(reasoning) => reasoning.native_step.as_ref(),
         Item::FunctionCall(call) => call.native_step.as_ref(),
         _ => None,
     };
-    native
-        .map(serde_json::to_string)
-        .unwrap_or_else(|| serde_json::to_string(item))
-        .map(|text| text.len() as u64)
-        .unwrap_or(0)
-        .div_ceil(4)
+    native.map_or_else(|| json_tokens(item), json_tokens)
 }
 
 pub fn estimate_total(items: &[Item]) -> u64 {
-    items.iter().map(estimate_tokens).sum()
+    estimate_total_for(items, &ReasoningReplay::All)
+}
+
+pub fn estimate_total_for(items: &[Item], replay: &ReasoningReplay) -> u64 {
+    items
+        .iter()
+        .map(|item| estimate_tokens_for(item, replay))
+        .sum()
 }
 
 /// What the last completed model call reported, and the serialized estimate
@@ -143,13 +242,22 @@ pub struct Calibration {
 /// count. Without a provider total since the history was last rewritten,
 /// `estimated` stands alone.
 pub fn context_tokens(history: &[Item], estimated: u64, calibration: Option<Calibration>) -> u64 {
+    context_tokens_for(history, estimated, calibration, &ReasoningReplay::All)
+}
+
+pub fn context_tokens_for(
+    history: &[Item],
+    estimated: u64,
+    calibration: Option<Calibration>,
+    replay: &ReasoningReplay,
+) -> u64 {
     let Some(calibration) = calibration.filter(|calibration| calibration.total_tokens > 0) else {
         return estimated;
     };
     let reasoning = if calibration.reasoning_included == Some(true) {
         0
     } else {
-        past_reasoning_tokens(history)
+        past_reasoning_tokens_for(history, replay)
     };
     calibration.total_tokens + reasoning + estimated.saturating_sub(calibration.estimate)
 }
@@ -157,6 +265,10 @@ pub fn context_tokens(history: &[Item], estimated: u64, calibration: Option<Cali
 /// Encrypted reasoning before the latest user message, which the provider
 /// leaves out of its usage unless it sends `x-reasoning-included`.
 pub fn past_reasoning_tokens(history: &[Item]) -> u64 {
+    past_reasoning_tokens_for(history, &ReasoningReplay::All)
+}
+
+pub fn past_reasoning_tokens_for(history: &[Item], replay: &ReasoningReplay) -> u64 {
     let Some(last_user) = history.iter().rposition(
         |item| matches!(item, Item::Message(message) if matches!(message.role, Role::User)),
     ) else {
@@ -165,7 +277,9 @@ pub fn past_reasoning_tokens(history: &[Item]) -> u64 {
     history[..last_user]
         .iter()
         .filter_map(|item| match item {
-            Item::Reasoning(reasoning) => reasoning.encrypted_content.as_ref(),
+            Item::Reasoning(reasoning) if replay.replays_encrypted_reasoning(reasoning) => {
+                reasoning.encrypted_content.as_ref()
+            }
             _ => None,
         })
         .map(|content| reasoning_tokens(content.len()))
@@ -189,6 +303,10 @@ pub fn reasoning_tokens(encoded_len: usize) -> u64 {
 /// stay whole. At least one item stays ahead of it to compact; a history that
 /// cannot be split without breaking a pair compacts entirely.
 pub fn tail_start(history: &[Item], budget: &Budget) -> usize {
+    tail_start_for(history, budget, &ReasoningReplay::All)
+}
+
+pub fn tail_start_for(history: &[Item], budget: &Budget, replay: &ReasoningReplay) -> usize {
     let mut tokens = 0;
     let mut messages = 0;
     let mut start = history.len();
@@ -200,7 +318,7 @@ pub fn tail_start(history: &[Item], budget: &Budget) -> usize {
             break;
         }
         let before = tokens;
-        tokens += estimate_tokens(item);
+        tokens += estimate_tokens_for(item, replay);
         if before < budget.keep_tokens && tokens >= budget.keep_tokens {
             token_start = index;
         }
@@ -597,9 +715,14 @@ fn prepare_head(
 /// are cleared, one item at a time, until it does. The summarizer reads what
 /// the calls returned instead of placeholders; whatever is cleared keeps its
 /// capture path in the placeholder.
-fn prepare_summary_input(head: &[Item], protect_recent: usize, limit: u64) -> Vec<Item> {
+fn prepare_summary_input(
+    head: &[Item],
+    protect_recent: usize,
+    limit: u64,
+    replay: &ReasoningReplay,
+) -> Vec<Item> {
     let mut items = prepare_head(head, protect_recent, true, None);
-    let mut total = estimate_total(&items);
+    let mut total = estimate_total_for(&items, replay);
     if total > limit {
         let protected_from = protected_output_from(&items, protect_recent);
         let mut signed = false;
@@ -627,14 +750,14 @@ fn prepare_summary_input(head: &[Item], protect_recent: usize, limit: u64) -> Ve
                 _ => None,
             };
             if let Some(replacement) = replacement {
-                let before = estimate_tokens(item);
-                let after = estimate_tokens(&replacement);
+                let before = estimate_tokens_for(item, replay);
+                let after = estimate_tokens_for(&replacement, replay);
                 total = total.saturating_sub(before).saturating_add(after);
                 *item = replacement;
             }
         }
     }
-    cap(bound(items, limit))
+    cap_for(bound_for(items, limit, replay), replay)
 }
 
 /// Last layer: user and assistant text only, with a note saying so.
@@ -661,10 +784,14 @@ pub fn trim(head: &[Item]) -> Vec<Item> {
 /// can put a user message between the two) is dropped as well, so what
 /// remains stays a valid request.
 pub fn bound(items: Vec<Item>, max_tokens: u64) -> Vec<Item> {
+    bound_for(items, max_tokens, &ReasoningReplay::All)
+}
+
+pub fn bound_for(items: Vec<Item>, max_tokens: u64, replay: &ReasoningReplay) -> Vec<Item> {
     let mut sized: Vec<(Item, u64)> = items
         .into_iter()
         .map(|item| {
-            let tokens = estimate_tokens(&item);
+            let tokens = estimate_tokens_for(&item, replay);
             (item, tokens)
         })
         .collect();
@@ -818,13 +945,17 @@ fn insert_drop_notice(items: &mut Vec<Item>, index: usize) {
 /// assistant text, and the oldest of those are dropped until the head fits;
 /// a last turn still over the cap loses its oldest items (see `bound`).
 pub fn cap(cleared: Vec<Item>) -> Vec<Item> {
-    if estimate_total(&cleared) <= MAX_HEAD_TOKENS {
+    cap_for(cleared, &ReasoningReplay::All)
+}
+
+pub fn cap_for(cleared: Vec<Item>, replay: &ReasoningReplay) -> Vec<Item> {
+    if estimate_total_for(&cleared, replay) <= MAX_HEAD_TOKENS {
         return cleared;
     }
     let mut recent_tokens = 0;
     let mut recent_start = cleared.len();
     for (index, item) in cleared.iter().enumerate().rev() {
-        recent_tokens += estimate_tokens(item);
+        recent_tokens += estimate_tokens_for(item, replay);
         if recent_tokens > MAX_HEAD_TOKENS / 2 {
             break;
         }
@@ -836,11 +967,11 @@ pub fn cap(cleared: Vec<Item>) -> Vec<Item> {
         .map(|offset| recent_start + offset)
         .filter(|&turn| turn > 0)
     else {
-        return bound(cleared, MAX_HEAD_TOKENS);
+        return bound_for(cleared, MAX_HEAD_TOKENS, replay);
     };
     let mut capped = trim(&cleared[..turn]);
     capped.extend_from_slice(&cleared[turn..]);
-    bound(capped, MAX_HEAD_TOKENS)
+    bound_for(capped, MAX_HEAD_TOKENS, replay)
 }
 
 /// How to compact `originals[..split]`, decided without I/O so the
@@ -875,18 +1006,60 @@ pub fn plan(
     budget: &Budget,
     stuck_head_tokens: Option<u64>,
 ) -> Option<Plan> {
-    plan_with_request(originals, sent, budget, stuck_head_tokens, false, true)
+    plan_for(
+        originals,
+        sent,
+        budget,
+        stuck_head_tokens,
+        &ReasoningReplay::All,
+    )
+}
+
+pub fn plan_for(
+    originals: &[Item],
+    sent: usize,
+    budget: &Budget,
+    stuck_head_tokens: Option<u64>,
+    replay: &ReasoningReplay,
+) -> Option<Plan> {
+    plan_with_request(
+        originals,
+        sent,
+        budget,
+        stuck_head_tokens,
+        false,
+        true,
+        replay,
+    )
 }
 
 /// Like [`plan`], but also clears the most recent tool outputs when a provider
 /// rejected the request and protecting them left compaction unable to shrink it.
 pub fn plan_unprotected(originals: &[Item], sent: usize, budget: &Budget) -> Option<Plan> {
-    plan_with_request(originals, sent, budget, None, false, false)
+    plan_unprotected_for(originals, sent, budget, &ReasoningReplay::All)
+}
+
+pub fn plan_unprotected_for(
+    originals: &[Item],
+    sent: usize,
+    budget: &Budget,
+    replay: &ReasoningReplay,
+) -> Option<Plan> {
+    plan_with_request(originals, sent, budget, None, false, false, replay)
 }
 
 /// Plans an explicit request without the automatic usage threshold. Small text
 /// histories stay unchanged; eligible tool bulk is cleared before summarizing.
 pub fn requested_plan(originals: &[Item], sent: usize, budget: &Budget) -> Option<Plan> {
+    requested_plan_for(originals, sent, budget, &ReasoningReplay::All)
+}
+
+pub fn requested_plan_for(
+    originals: &[Item],
+    sent: usize,
+    budget: &Budget,
+    replay: &ReasoningReplay,
+) -> Option<Plan> {
     let budget = Budget {
         window: if budget.window == 0 {
             u64::MAX
@@ -900,7 +1073,7 @@ pub fn requested_plan(originals: &[Item], sent: usize, budget: &Budget) -> Optio
         },
         ..*budget
     };
-    plan_with_request(originals, sent, &budget, None, true, true)
+    plan_with_request(originals, sent, &budget, None, true, true, replay)
 }
 
 fn plan_with_request(
@@ -910,9 +1083,10 @@ fn plan_with_request(
     stuck_head_tokens: Option<u64>,
     requested: bool,
     protect_recent: bool,
+    replay: &ReasoningReplay,
 ) -> Option<Plan> {
-    let mut split = tail_start(originals, budget).min(sent);
-    let mid_turn = estimate_total(&originals[split..]) > budget.target();
+    let mut split = tail_start_for(originals, budget, replay).min(sent);
+    let mid_turn = estimate_total_for(&originals[split..], replay) > budget.target();
     if mid_turn {
         split = sent;
     }
@@ -920,7 +1094,7 @@ fn plan_with_request(
         return None;
     }
     let (head, tail) = originals.split_at(split);
-    let head_tokens = estimate_total(head);
+    let head_tokens = estimate_total_for(head, replay);
     if requested && head_tokens < 1024 {
         return None;
     }
@@ -936,7 +1110,10 @@ fn plan_with_request(
     } else {
         0
     };
-    let mut cleared = cap(bound(clear_tools(&head, protect), budget.trigger()));
+    let mut cleared = cap_for(
+        bound_for(clear_tools(&head, protect), budget.trigger(), replay),
+        replay,
+    );
     let answered_in_tail: HashSet<String> = tail
         .iter()
         .filter_map(|item| match item {
@@ -945,13 +1122,13 @@ fn plan_with_request(
         })
         .collect();
     repair(&mut cleared, &answered_in_tail);
-    let tail_tokens = estimate_total(tail);
+    let tail_tokens = estimate_total_for(tail, replay);
     let head_non_durable_tokens: u64 = head
         .iter()
         .filter(|item| !Durable::is_copy(item))
-        .map(estimate_tokens)
+        .map(|item| estimate_tokens_for(item, replay))
         .sum();
-    let cleared_tokens = estimate_total(&cleared);
+    let cleared_tokens = estimate_total_for(&cleared, replay);
     let fits_target = cleared_tokens + tail_tokens <= budget.target();
     let local = if requested {
         fits_target && cleared_tokens < head_non_durable_tokens
@@ -964,13 +1141,17 @@ fn plan_with_request(
         let fallback = if tail.is_empty() {
             cleared.clone()
         } else {
-            bound(trim(&head), budget.target().saturating_sub(tail_tokens))
+            bound_for(
+                trim(&head),
+                budget.target().saturating_sub(tail_tokens),
+                replay,
+            )
         };
         // Keep `Durable::Workspace` in the model-summarization request so its
         // leading Turn-1 prefix stays byte-identical to earlier cached turns,
         // while still clearing superseded instructions, memories, and
         // scratchpad copies; fallback and snapshots carry no durable copies.
-        let mut input = prepare_summary_input(&head, protect, budget.trigger());
+        let mut input = prepare_summary_input(&head, protect, budget.trigger(), replay);
         repair(&mut input, &HashSet::new());
         Summary::Model { input, fallback }
     };
@@ -1130,6 +1311,7 @@ async fn stream_summary_once(
                 StreamEvent::Answered(mut answered) => {
                     attempt_requested_at = answered.sent_at.take();
                     attempts = attempts.saturating_add(std::mem::take(&mut answered.auth_resends));
+                    answered.reasoning_replay = None;
                     routing = Some(answered);
                 }
                 StreamEvent::Retry { discard: true, .. } => {
@@ -2669,5 +2851,279 @@ mod tests {
         assert_eq!(summarized.call.response_id, "resp_first_billed");
         assert_eq!(summarized.call.usage.total_tokens, 77);
         assert!(summarized.summary.is_err());
+    }
+
+    fn plaintext_reasoning(source: ReasoningSource, text: &str) -> Item {
+        Item::Reasoning(crate::item::Reasoning {
+            kind: crate::item::ReasoningTag::Reasoning,
+            id: "r1".into(),
+            summary: Vec::new(),
+            content: vec![json!({"type": "reasoning_text", "text": text})],
+            encrypted_content: None,
+            native_step: None,
+            source: Some(source),
+        })
+    }
+
+    #[test]
+    fn estimate_tokens_for_excludes_unsent_reasoning_across_wire_apis() {
+        let chat_source = ReasoningSource::scope("deepseek");
+        let other_source = ReasoningSource::scope("other");
+        let huge = "thought ".repeat(2_000);
+        let chat_reasoning = plaintext_reasoning(chat_source.clone(), &huge);
+        let foreign_reasoning = plaintext_reasoning(other_source.clone(), &huge);
+
+        // Chat Completions with reasoning_text = false sends no reasoning back.
+        let chat_off = ReasoningReplay::Chat {
+            source: chat_source.clone(),
+            reasoning_text: false,
+            open_router_model: None,
+        };
+        assert_eq!(estimate_tokens_for(&chat_reasoning, &chat_off), 0);
+        assert_eq!(estimate_tokens_for(&foreign_reasoning, &chat_off), 0);
+        assert!(estimate_tokens(&chat_reasoning) > 3_000);
+
+        // Chat Completions with reasoning_text = true counts only matching-source text.
+        let chat_on = ReasoningReplay::Chat {
+            source: chat_source.clone(),
+            reasoning_text: true,
+            open_router_model: None,
+        };
+        let expected_text_tokens = (serde_json::to_string(&huge).unwrap().len() as u64).div_ceil(4);
+        assert_eq!(
+            estimate_tokens_for(&chat_reasoning, &chat_on),
+            expected_text_tokens
+        );
+        assert_eq!(estimate_tokens_for(&foreign_reasoning, &chat_on), 0);
+        let empty_reasoning = plaintext_reasoning(chat_source.clone(), "");
+        assert_eq!(estimate_tokens_for(&empty_reasoning, &chat_on), 0);
+
+        // OpenRouter Chat Completions counts matching model's details or text only.
+        let details = vec![json!({"type": "reasoning.encrypted", "data": "d".repeat(400)})];
+        let mut or_details = plaintext_reasoning(chat_source.clone(), &huge);
+        let Item::Reasoning(ref mut r) = or_details else {
+            unreachable!();
+        };
+        r.native_step = Some(json!({"model": "vendor/m1", "reasoning_details": details.clone()}));
+        let or_replay = ReasoningReplay::Chat {
+            source: chat_source.clone(),
+            reasoning_text: false,
+            open_router_model: Some("vendor/m1".into()),
+        };
+        assert_eq!(
+            estimate_tokens_for(&or_details, &or_replay),
+            (serde_json::to_string(&details).unwrap().len() as u64).div_ceil(4)
+        );
+        let or_other_model = ReasoningReplay::Chat {
+            source: chat_source.clone(),
+            reasoning_text: false,
+            open_router_model: Some("vendor/m2".into()),
+        };
+        assert_eq!(estimate_tokens_for(&or_details, &or_other_model), 0);
+        let mut or_empty_details = or_details.clone();
+        if let Item::Reasoning(ref mut r) = or_empty_details {
+            r.native_step = Some(json!({"model": "vendor/m1", "reasoning_details": []}));
+        }
+        assert_eq!(estimate_tokens_for(&or_empty_details, &or_replay), 0);
+        let mut or_text = plaintext_reasoning(chat_source.clone(), &huge);
+        if let Item::Reasoning(ref mut r) = or_text {
+            r.native_step = Some(json!({"model": "vendor/m1", "reasoning_content": huge}));
+        }
+        assert_eq!(
+            estimate_tokens_for(&or_text, &or_replay),
+            expected_text_tokens
+        );
+
+        // Responses API strips plaintext `content` when reasoning_text = false,
+        // keeps `encrypted_content`/`summary`, and drops foreign sources.
+        let resp_off = ReasoningReplay::Responses {
+            source: chat_source.clone(),
+            reasoning_text: false,
+        };
+        let resp_on = ReasoningReplay::Responses {
+            source: chat_source.clone(),
+            reasoning_text: true,
+        };
+        let resp_off_tokens = estimate_tokens_for(&chat_reasoning, &resp_off);
+        let resp_on_tokens = estimate_tokens_for(&chat_reasoning, &resp_on);
+        assert!(
+            resp_off_tokens < 50,
+            "content must be stripped: {resp_off_tokens}"
+        );
+        assert!(
+            resp_on_tokens > 3_000,
+            "content must be counted: {resp_on_tokens}"
+        );
+        assert_eq!(estimate_tokens_for(&foreign_reasoning, &resp_on), 0);
+
+        // Messages API counts only signed Anthropic thinking blocks.
+        let anthropic_signed = Item::Reasoning(crate::item::Reasoning {
+            kind: crate::item::ReasoningTag::Reasoning,
+            id: "msg_1:0".into(),
+            summary: vec![json!({"type": "summary_text", "text": "plan".repeat(200)})],
+            content: Vec::new(),
+            encrypted_content: Some("sig_abc".into()),
+            native_step: None,
+            source: Some(ReasoningSource::Anthropic),
+        });
+        let anthropic_unsigned = Item::Reasoning(crate::item::Reasoning {
+            kind: crate::item::ReasoningTag::Reasoning,
+            id: "msg_1:1".into(),
+            summary: vec![json!({"type": "summary_text", "text": "plan".repeat(200)})],
+            content: Vec::new(),
+            encrypted_content: None,
+            native_step: None,
+            source: Some(ReasoningSource::Anthropic),
+        });
+        assert!(estimate_tokens_for(&anthropic_signed, &ReasoningReplay::Messages) > 100);
+        assert_eq!(
+            estimate_tokens_for(&anthropic_unsigned, &ReasoningReplay::Messages),
+            0
+        );
+        assert_eq!(
+            estimate_tokens_for(&chat_reasoning, &ReasoningReplay::Messages),
+            0
+        );
+
+        // Interactions API counts only signed Gemini thoughts.
+        let gemini_signed = Item::Reasoning(crate::item::Reasoning {
+            kind: crate::item::ReasoningTag::Reasoning,
+            id: "gemini/1/0".into(),
+            summary: vec![json!({"type": "summary_text", "text": "step".repeat(200)})],
+            content: Vec::new(),
+            encrypted_content: Some("sig".repeat(100)),
+            native_step: None,
+            source: Some(ReasoningSource::Gemini),
+        });
+        let gemini_unsigned = Item::Reasoning(crate::item::Reasoning {
+            kind: crate::item::ReasoningTag::Reasoning,
+            id: "gemini/1/1".into(),
+            summary: vec![json!({"type": "summary_text", "text": "step".repeat(200)})],
+            content: Vec::new(),
+            encrypted_content: None,
+            native_step: None,
+            source: Some(ReasoningSource::Gemini),
+        });
+        assert!(estimate_tokens_for(&gemini_signed, &ReasoningReplay::Interactions) > 200);
+        assert_eq!(
+            estimate_tokens_for(&gemini_unsigned, &ReasoningReplay::Interactions),
+            0
+        );
+        assert_eq!(
+            estimate_tokens_for(&chat_reasoning, &ReasoningReplay::Interactions),
+            0
+        );
+    }
+
+    #[test]
+    fn past_reasoning_tokens_for_counts_only_matching_responses_encrypted_reasoning() {
+        let mut openai_item = encrypted_reasoning(40_000);
+        if let Item::Reasoning(ref mut r) = openai_item {
+            r.source = Some(ReasoningSource::scope("openai"));
+        }
+        let mut other_item = encrypted_reasoning(40_000);
+        if let Item::Reasoning(ref mut r) = other_item {
+            r.source = Some(ReasoningSource::scope("other"));
+        }
+        let history = vec![
+            Item::user_text("first"),
+            openai_item,
+            other_item,
+            Item::user_text("second"),
+        ];
+
+        assert_eq!(
+            past_reasoning_tokens_for(
+                &history,
+                &ReasoningReplay::Chat {
+                    source: ReasoningSource::scope("openai"),
+                    reasoning_text: false,
+                    open_router_model: None,
+                }
+            ),
+            0
+        );
+        assert_eq!(
+            past_reasoning_tokens_for(&history, &ReasoningReplay::Messages),
+            0
+        );
+        assert_eq!(
+            past_reasoning_tokens_for(&history, &ReasoningReplay::Interactions),
+            0
+        );
+        assert_eq!(
+            past_reasoning_tokens_for(
+                &history,
+                &ReasoningReplay::Responses {
+                    source: ReasoningSource::scope("openai"),
+                    reasoning_text: false,
+                }
+            ),
+            reasoning_tokens(40_000)
+        );
+        assert_eq!(
+            past_reasoning_tokens(&history),
+            2 * reasoning_tokens(40_000)
+        );
+    }
+
+    #[test]
+    fn compaction_sizing_ignores_unsent_reasoning() {
+        let source = ReasoningSource::scope("deepseek");
+        let replay = ReasoningReplay::Chat {
+            source: source.clone(),
+            reasoning_text: false,
+            open_router_model: None,
+        };
+        let big_reasoning = || plaintext_reasoning(source.clone(), &"r".repeat(20_000));
+
+        // 1. tail_start_for preserves real turns up to keep_tokens instead of letting
+        //    unsent reasoning exhaust keep_tokens.
+        let history = vec![
+            Item::user_text("turn 0"),
+            assistant("reply 0"),
+            Item::user_text("turn 1"),
+            big_reasoning(),
+            assistant("reply 1"),
+            Item::user_text("turn 2"),
+            big_reasoning(),
+            assistant("reply 2"),
+        ];
+        let b = budget(2_000, 1);
+        assert_eq!(
+            tail_start(&history, &b),
+            5,
+            "legacy All hits keep_tokens inside turn 2's reasoning"
+        );
+        assert_eq!(
+            tail_start_for(&history, &b, &replay),
+            2,
+            "dialect-aware tail_start keeps turns 1..=2 because reasoning is unsent"
+        );
+
+        // 2. bound_for does not drop real turns when only unsent reasoning exceeds max_tokens.
+        let bounded = bound_for(history.clone(), 1_000, &replay);
+        assert_eq!(bounded.len(), history.len());
+
+        // 3. requested_plan_for summarizes text-only history via Summary::Model instead of
+        //    returning a no-op Summary::Local that only strips unsent reasoning.
+        let text_history = vec![
+            Item::user_text("u ".repeat(3_000)),
+            big_reasoning(),
+            assistant(&"a ".repeat(3_000)),
+            Item::user_text("follow up"),
+            assistant("done"),
+        ];
+        let req_budget = Budget {
+            window: 200_000,
+            ..budget(100, 1)
+        };
+        let plan =
+            requested_plan_for(&text_history, text_history.len(), &req_budget, &replay).unwrap();
+        assert!(
+            matches!(plan.summary, Summary::Model { .. }),
+            "expected model summary when only unsent reasoning would be cleared, got {:?}",
+            plan.summary
+        );
     }
 }

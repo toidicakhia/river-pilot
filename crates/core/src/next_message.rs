@@ -17,15 +17,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OnceCell, Semaphore};
 
-use river_pilot_harness::{
-    HttpClient, InteractionsClient, MessagesClient, RetryPolicy, SessionAuth,
-};
-
 use crate::{
     app::{Core, State},
     config::Config,
     model::{Attachment, Placement, Status, Thread},
-    provider::{Api, Provider},
+    one_shot::{self, Pinned},
+    provider::Provider,
     providers::{Accounts, Route},
 };
 
@@ -1501,22 +1498,7 @@ pub(crate) fn fast_model(model: &str) -> bool {
 /// sent under another account than the one it was asked under. Another
 /// sign-in is not offered until it can be pinned.
 fn suggesting_provider(accounts: &Accounts, provider: &Provider) -> bool {
-    provider.api != Api::Chat
-        && provider.account().is_none_or(|name| {
-            accounts
-                .get(name)
-                .is_some_and(|account| account.pins() && account.ready())
-        })
-}
-
-/// Whether `reference` runs at its plain context window: no window override
-/// that sends another model id or header, which a suggestion would not send.
-fn plain_window(config: &Config, reference: &str) -> bool {
-    !config
-        .model_info(reference)
-        .windows
-        .get(&config.window(reference, 0).to_string())
-        .is_some_and(|over| over.header.is_some() || over.model_id.is_some())
+    one_shot::provider_can_answer(accounts, provider, false)
 }
 
 /// Whether `model`, listed by `provider`, is offered for Tab suggestions:
@@ -1534,7 +1516,7 @@ pub(crate) fn offered(
             || (!model.is_empty()
                 && !crate::app::is_deployment_handle(model)
                 && !crate::app::excluded_family(&model.to_ascii_lowercase())))
-        && plain_window(config, &format!("{}/{model}", provider.id))
+        && one_shot::plain_window(config, &format!("{}/{model}", provider.id))
 }
 
 /// Where a suggestion for the model `reference` names goes now, or `None`
@@ -1577,83 +1559,6 @@ async fn same_provider(state: &State, thread_model: &str, route: &Route) -> bool
     crate::providers::route(state, thread_model)
         .await
         .is_ok_and(|thread| same_service(&thread.provider, &route.provider))
-}
-
-/// A credential pinned for one suggestion, and the identity it was pinned
-/// to; neither for a provider whose credential names no account.
-struct Pinned {
-    session: Option<Arc<dyn SessionAuth>>,
-    identity: Option<String>,
-}
-
-fn pin(accounts: &Accounts, provider: &Provider) -> Option<Pinned> {
-    let Some(name) = provider.account() else {
-        return Some(Pinned {
-            session: None,
-            identity: None,
-        });
-    };
-    let account = accounts.get(name)?;
-    if !account.pins() {
-        return None;
-    }
-    let (session, identity) = account.pinned()?;
-    Some(Pinned {
-        session: Some(session),
-        identity: Some(identity),
-    })
-}
-
-/// The identity `provider`'s account would pin now (`Account::identity`).
-fn identity(accounts: &Accounts, provider: &Provider) -> Option<String> {
-    accounts.get(provider.account()?)?.identity()
-}
-
-/// One suggestion's request to `route`, with the pinned credential: sent
-/// once, never refreshed or retried, its stream cut and its output capped
-/// (`river_pilot_harness`'s `preview_text`).
-async fn preview_text(
-    route: &Route,
-    session: Option<Arc<dyn SessionAuth>>,
-    instructions: &str,
-    input: String,
-) -> Result<Option<String>> {
-    let endpoint = route.provider.endpoint();
-    let retry = RetryPolicy::default();
-    let dialect = route.dialect.clone();
-    // A provider's effort list can span several models. Keep the low hint for
-    // the original fast tier only; otherwise let the model choose its default.
-    let effort = (fast_model(&route.model)
-        && (dialect.efforts.is_empty() || dialect.efforts.iter().any(|e| e == "low")))
-    .then_some("low");
-    match route.provider.api {
-        Api::Responses => {
-            HttpClient::new(endpoint, retry)?
-                .with_extra_headers(route.provider.headers.iter())?
-                .with_dialect(dialect)
-                .with_session(session)
-                .preview_text(&route.model, instructions, input, effort)
-                .await
-        }
-        Api::Messages => {
-            MessagesClient::new(endpoint, retry)?
-                .with_extra_headers(route.provider.headers.iter())?
-                .with_dialect(dialect)?
-                .with_session(session)
-                .preview_text(&route.model, instructions, input)
-                .await
-        }
-        Api::Interactions => {
-            InteractionsClient::new(endpoint, retry)?
-                .with_extra_headers(route.provider.headers.iter())?
-                .with_dialect(dialect)
-                .with_session(session)
-                .preview_text(&route.model, instructions, input, effort)
-                .await
-        }
-        // Never offered (`suggesting_provider`).
-        Api::Chat => Ok(None),
-    }
 }
 
 /// The user's next message, suggested for the reply at `seq` in thread
@@ -1814,7 +1719,7 @@ async fn suggest_with_trigger(
             );
             return None;
         }
-        let Some(pinned) = pin(&state.catalog.accounts, &route.provider) else {
+        let Some(pinned) = one_shot::pin(&state.catalog.accounts, &route.provider) else {
             skipped(
                 SkipReason::ProviderUnavailable,
                 "The suggestion model's sign-in or key cannot be pinned",
@@ -1825,7 +1730,7 @@ async fn suggest_with_trigger(
         let current = || async {
             state.config.lock().next_message.model == reference
                 && target(state, &reference).await.as_ref() == Some(&route)
-                && identity(&state.catalog.accounts, &route.provider) == pinned_identity
+                && one_shot::identity(&state.catalog.accounts, &route.provider) == pinned_identity
                 && snapshot(core, id, seq).await.as_ref() == Some(&original)
                 && same_provider(state, &original.thread_model, &route).await
         };
@@ -2113,7 +2018,8 @@ pub(crate) async fn debug_info(core: &Core, thread_id: Option<&str>, refresh: bo
                                             Some("The thread's turns go to another provider"),
                                             Some(configured_model.clone()),
                                         ))
-                                    } else if pin(&core.state.catalog.accounts, provider).is_none()
+                                    } else if one_shot::pin(&core.state.catalog.accounts, provider)
+                                        .is_none()
                                     {
                                         Some((
                                             SkipReason::ProviderUnavailable,
@@ -2332,11 +2238,19 @@ async fn generate_with_trigger<F: Future<Output = bool> + Send>(
                 diagnostic: Some(generating_diag),
                 started,
             };
-            let raw = preview_text(
+            // A provider's effort list can span several models. Keep the low
+            // hint for the original fast tier only; otherwise let the model
+            // choose its default.
+            let effort = (fast_model(&route.model)
+                && (route.dialect.efforts.is_empty()
+                    || route.dialect.efforts.iter().any(|effort| effort == "low")))
+            .then_some("low");
+            let raw = one_shot::preview_text(
                 route,
                 pinned.session,
                 &format!("{VOICE} {INSTRUCTIONS}"),
                 original.input(),
+                effort,
             )
             .await;
             // Only the outcome is logged: never the text, nor a failed

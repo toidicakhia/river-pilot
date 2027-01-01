@@ -158,6 +158,11 @@ pub struct Config {
     /// reads that file after a rollback.
     #[serde(skip_deserializing)]
     pub next_message: NextMessage,
+    /// The model that decides routine approvals, from `decision.toml`: sent to
+    /// clients, never in `config.toml`, so a build from before it still reads
+    /// that file after a rollback.
+    #[serde(skip_deserializing)]
+    pub decision: DecisionModel,
     /// Phones that connect straight to this daemon, from `phones.toml`
     /// (`crate::phones`): sent to clients, never in `config.toml`, so a
     /// build from before it still reads that file after a rollback.
@@ -1681,6 +1686,22 @@ impl NextMessage {
     }
 }
 
+/// The model that may approve routine approval requests on its own, from
+/// `decision.toml` beside `config.toml`. Off until both `model` names a
+/// listed `<provider>/<model>` reference and `approvals` is true. A model
+/// that is not, or no longer, listed is off, never another model.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct DecisionModel {
+    /// A listed `<provider>/<model>` reference. Empty, the default, is off.
+    pub model: String,
+    /// Whether that model may answer routine approvals that would otherwise
+    /// wait for the user. Off by default.
+    pub approvals: bool,
+}
+
+impl_side_file!(pub DecisionModel, "decision.toml", "decision model");
+
 /// Phones that connect straight to this daemon, with no relay
 /// (`crate::phones`), from `phones.toml`. Off by default: nothing listens
 /// until `enabled` is on and `address` names where phones connect.
@@ -2000,6 +2021,7 @@ impl Config {
         config.phones_moved = false;
         config.hosted_relays = false;
         config.keep_awake = false;
+        config.decision = DecisionModel::default();
         config
     }
 }
@@ -2099,6 +2121,7 @@ impl Default for Config {
             shared_daemon: SharedDaemon::default(),
             team_sharing: crate::team_sharing::TeamSharingConfig::default(),
             next_message: NextMessage::default(),
+            decision: DecisionModel::default(),
             phones: Phones::default(),
             connections: None,
             phones_moving: None,
@@ -2802,6 +2825,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.shared_daemon = SharedDaemon::load(path)?;
     config.team_sharing = crate::team_sharing::TeamSharingConfig::load(path)?;
     config.next_message = NextMessage::selection(path)?;
+    config.decision = DecisionModel::load(path)?;
     config.phones = Phones::load(path)?;
     config.connections = load_connections(path)?;
     config.phones_moving = connections_pending(path)?;
@@ -2897,6 +2921,7 @@ fn resolve_config(mut settings: Value, apply_env: bool) -> Result<Config> {
     root.remove("hostAccess");
     root.remove("sharedDaemon");
     root.remove("nextMessage");
+    root.remove("decision");
     root.remove("phones");
     root.remove("connections");
     root.remove("phonesMoving");
@@ -4933,6 +4958,7 @@ impl WatchedSettings {
                 SharedDaemon::path(path),
                 crate::team_sharing::TeamSharingConfig::path(path),
                 NextMessage::path(path),
+                DecisionModel::path(path),
                 Phones::path(path),
                 connections_path(path),
                 crate::iroh_hosts::path_beside(path),
@@ -5943,6 +5969,7 @@ fn patch_locked(
             NextMessage::path,
             NextMessage::patch_selection,
         ),
+        ("decision", DecisionModel::path, DecisionModel::patch),
     ];
     for &(key, file_path, apply) in side_patches {
         if let Some(setting) = patch.as_object_mut().and_then(|root| root.remove(key)) {

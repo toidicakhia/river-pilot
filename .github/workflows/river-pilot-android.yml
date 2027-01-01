@@ -3,6 +3,8 @@ name: River Pilot Android
 on:
   # Android builds on hosted Linux runners; it publishes alongside desktop
   # releases on every push to main, a release-* tag, or a release dispatch.
+  # A main-only Play bundle dispatch uploads an AAB artifact without publishing;
+  # a package-ownership dispatch builds only an inert signed proof APK.
   push:
     branches: [main]
     tags: ['release-*']
@@ -12,6 +14,18 @@ on:
         description: Sign the APK and publish it as a GitHub release
         type: boolean
         default: false
+      play_bundle:
+        description: Prepare a signed Google Play AAB artifact without publishing (main only)
+        type: boolean
+        default: false
+      ownership_snippet:
+        description: Google package-registration snippet; creates only a signed proof APK (main only)
+        type: string
+        required: false
+      ownership_certificate:
+        description: Eligible SHA-256 signing-certificate fingerprint shown by Google
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -25,12 +39,55 @@ env:
 
 # Action pins are full-length commit SHAs.
 jobs:
+  options:
+    name: Validate Android dispatch options
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.options.outputs.mode }}
+    steps:
+      - name: Select the artifact to prepare
+        id: options
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE: ${{ inputs.release }}
+          PLAY_BUNDLE: ${{ inputs.play_bundle }}
+          OWNERSHIP_SNIPPET: ${{ inputs.ownership_snippet }}
+          OWNERSHIP_CERTIFICATE: ${{ inputs.ownership_certificate }}
+        run: |
+          set -euo pipefail
+          mode=app
+          if [ "$EVENT" = workflow_dispatch ]; then
+            if [ -n "$OWNERSHIP_SNIPPET" ]; then
+              if [ "$RELEASE" = true ] || [ "$PLAY_BUNDLE" = true ] || [ -z "$OWNERSHIP_CERTIFICATE" ]; then
+                echo "An ownership proof needs its eligible certificate and cannot be combined with a release or Play bundle" >&2
+                exit 1
+              fi
+              mode=ownership
+            elif [ -n "$OWNERSHIP_CERTIFICATE" ]; then
+              echo "An ownership certificate needs its registration snippet" >&2
+              exit 1
+            elif [ "$PLAY_BUNDLE" = true ]; then
+              if [ "$RELEASE" = true ]; then
+                echo "Choose a Play bundle or a GitHub release, not both" >&2
+                exit 1
+              fi
+              mode=play
+            fi
+            if [ "$mode" != app ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "Play artifacts and ownership proofs must use reviewed main" >&2
+              exit 1
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
   # Two kinds of job run at once: River Pilot's native library, as release builds take it
   # (mobile-release: fat LTO), built for each ABI the app ships in a job of its own; and the tests
   # and lint, which need none of it. The apk job waits for both: it packages the libraries in the
   # release APK, compiled against the test job's Kotlin binding, and checks it, building no Rust.
   native:
     name: River Pilot Android native library (${{ matrix.abi }})
+    needs: options
+    if: needs.options.outputs.mode != 'ownership'
     runs-on: ubuntu-latest
     # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
     # ends instead of holding a runner for hours.
@@ -91,6 +148,8 @@ jobs:
 
   test:
     name: River Pilot Android tests (advisory)
+    needs: options
+    if: needs.options.outputs.mode != 'ownership'
     runs-on: ubuntu-latest
     # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
     # ends instead of holding a runner for hours.
@@ -156,6 +215,14 @@ jobs:
         # step ends instead of holding a runner for hours.
         timeout-minutes: 30
         run: apps/android/scripts/android-test.sh checks
+
+      - name: Test and lint the Google Play build
+        if: needs.options.outputs.mode == 'play'
+        working-directory: apps/android
+        run: |
+          ./gradlew --console=plain "-PriverPilot.android.version.code=$GITHUB_RUN_NUMBER" \
+            :app:testPlayUnitTest --tests ai.river.pilot.PlayDistributionTest
+          ./gradlew --console=plain "-PriverPilot.android.version.code=$GITHUB_RUN_NUMBER" :app:lintPlay
 
       # The binding generated from the native library built for this computer, which the apk job
       # compiles against instead of building that library again.
@@ -236,8 +303,8 @@ jobs:
   release:
     name: River Pilot Android release APK (advisory)
     # The release key signs reviewed code only.
-    if: needs.test.outputs.release == 'release'
-    needs: [test, native, apk]
+    if: needs.test.outputs.release == 'release' || (needs.options.outputs.mode == 'play' && github.ref == 'refs/heads/main')
+    needs: [options, test, native, apk]
     # The signing secrets live in the `mobile-release` environment
     # (docs/releasing.md).
     environment: mobile-release
@@ -328,16 +395,20 @@ jobs:
           RIVER_PILOT_ANDROID_KEY_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEY_PASSWORD }}
           RIVER_PILOT_RUST_LIBRARIES: ${{ runner.temp }}/rust-libraries
           RIVER_PILOT_KOTLIN_BINDING: ${{ runner.temp }}/kotlin-binding
+          PLAY_BUNDLE: ${{ needs.options.outputs.mode == 'play' }}
         run: |
           set -euo pipefail
-          apps/android/scripts/android-release.sh "$GITHUB_RUN_NUMBER" | tee "$RUNNER_TEMP/release.log"
-          grep -E '^(apk|version_code|sha256|certificate_sha256)=' "$RUNNER_TEMP/release.log" >> "$GITHUB_OUTPUT"
+          args=("$GITHUB_RUN_NUMBER")
+          if [ "$PLAY_BUNDLE" = true ]; then args+=(--play); fi
+          apps/android/scripts/android-release.sh "${args[@]}" | tee "$RUNNER_TEMP/release.log"
+          grep -E '^(apk|aab|version_code|sha256|certificate_sha256)=' "$RUNNER_TEMP/release.log" >> "$GITHUB_OUTPUT"
 
       - name: Remove the signing keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/river-pilot-android-release.jks"
 
       - name: Publish
+        if: needs.options.outputs.mode != 'play'
         env:
           GH_TOKEN: ${{ github.token }}
           APK: ${{ steps.build.outputs.apk }}
@@ -351,6 +422,63 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Attest build provenance
+        if: needs.options.outputs.mode != 'play'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: ${{ runner.temp }}/android-SHA256SUMS
+
+      - name: Upload the Google Play bundle
+        if: needs.options.outputs.mode == 'play'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: river-pilot-google-play-${{ github.run_number }}
+          path: apps/android/build/play/river-pilot-android.aab
+          if-no-files-found: error
+          retention-days: 7
+
+  ownership:
+    name: River Pilot package ownership proof
+    needs: options
+    if: needs.options.outputs.mode == 'ownership' && github.ref == 'refs/heads/main'
+    environment: mobile-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install proof APK build tools
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;36.0.0"'
+
+      - name: Build and sign the inert ownership proof
+        env:
+          OWNERSHIP_SNIPPET: ${{ inputs.ownership_snippet }}
+          OWNERSHIP_CERTIFICATE: ${{ inputs.ownership_certificate }}
+          RIVER_PILOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_BASE64 }}
+          RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
+          RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
+          RIVER_PILOT_ANDROID_KEY_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export RIVER_PILOT_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/river-pilot-ownership.jks"
+          trap 'rm -f "$RIVER_PILOT_ANDROID_KEYSTORE_PATH"' EXIT
+          printf '%s' "$RIVER_PILOT_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RIVER_PILOT_ANDROID_KEYSTORE_PATH"
+          apps/android/scripts/android-ownership-proof.sh "$OWNERSHIP_SNIPPET" "$OWNERSHIP_CERTIFICATE" \
+            "$RUNNER_TEMP/river-pilot-ownership.apk"
+
+      - name: Upload the ownership proof
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: river-pilot-package-ownership
+          path: ${{ runner.temp }}/river-pilot-ownership.apk
+          if-no-files-found: error
+          retention-days: 1

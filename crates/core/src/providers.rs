@@ -1167,7 +1167,11 @@ impl Catalog {
             // With what the sign-in last listed (`seat_listing_url`): in
             // this process, else as kept across starts, so a model only its
             // backend names is still known before the first listing.
-            let listed = cached().unwrap_or_else(|| self.kept_seat_models(provider));
+            let listed = if seat_listing_url(provider).is_some() {
+                cached().unwrap_or_else(|| self.kept_seat_models(provider))
+            } else {
+                Vec::new()
+            };
             return Some(self.offered(provider, listed));
         }
         Some(offered(provider, cached()?))
@@ -1212,6 +1216,50 @@ impl Catalog {
             .iter()
             .find(|entry| entry.id == id)?;
         Some(entry.chat.clone())
+    }
+
+    /// Whether `provider`'s current offered models are known without a network
+    /// fetch, and if so, the `owned_by` value `route()` would see for `id`.
+    /// `None` means the catalog is not yet known (uncached listing or unready
+    /// account), whereas `Some(None)` means the catalog is known and `id` has
+    /// no owner (for example under `models.fixed` or an unowned entry).
+    fn resolved_owner(&self, provider: &Provider, id: &str) -> Option<Option<String>> {
+        let models = self.known_models(provider)?;
+        Some(
+            models
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.owned_by),
+        )
+    }
+
+    /// The provider in `config` that already offers `id` without waiting on
+    /// any network fetch, using the same account readiness, model filters,
+    /// fixed lists, and supplemental seat listings as `provider_for`. Returns
+    /// `None` as soon as an earlier ready provider's listing is not yet cached
+    /// so a later provider never shadows it.
+    fn known_provider<'a>(&self, config: &'a Config, id: &str) -> Option<&'a Provider> {
+        for provider in &config.providers {
+            if self.excludes_fixed(provider, id) {
+                return None;
+            }
+            if self.accounts.require_ready(provider).is_err() {
+                continue;
+            }
+            let models = self.known_models(provider)?;
+            if models.iter().any(|entry| entry.id == id) {
+                return Some(provider);
+            }
+            if !provider.models.listed()
+                && seat_listing_url(provider).is_some()
+                && self
+                    .slot(provider)
+                    .is_none_or(|slot| slot.cached.read().is_none())
+            {
+                return None;
+            }
+        }
+        None
     }
 
     /// The most bytes a request to `provider` may have, as its model list
@@ -3585,6 +3633,32 @@ impl RoutedClient {
     fn group_name(&self, provider: &Provider) -> String {
         self.group_identity(provider).1
     }
+    fn effective_model(&self, config: &Config, model: &str) -> String {
+        let thread_model = self
+            .thread_id
+            .as_deref()
+            .and_then(|id| self.core.state.reader.lock().find_thread(id).ok().flatten())
+            .filter(|t| t.privacy_locked && !t.model.is_empty() && t.model != model)
+            .filter(|_| {
+                let presets = self.active_presets();
+                match crate::provider::split(&config.providers, model) {
+                    Some((provider, _)) => is_overflow_source(provider, presets),
+                    None => !model.contains('/'),
+                }
+            })
+            .map(|t| t.model);
+        thread_model.unwrap_or_else(|| model.to_owned())
+    }
+}
+
+fn provider_replay_matches(cached: &Provider, current: &Provider) -> bool {
+    cached.id == current.id
+        && cached.api == current.api
+        && cached.preset == current.preset
+        && cached.dialect == current.dialect
+        && cached.owner_dialects == current.owner_dialects
+        && cached.models == current.models
+        && cached.open_router() == current.open_router()
 }
 
 impl ResponsesClient for RoutedClient {
@@ -3897,21 +3971,8 @@ impl ResponsesClient for RoutedClient {
 
     fn omits_tools_on_read_only(&self, model: &str) -> bool {
         let config = self.core.state.config.lock().clone();
-        let thread_model = self
-            .thread_id
-            .as_deref()
-            .and_then(|id| self.core.state.reader.lock().find_thread(id).ok().flatten())
-            .filter(|t| t.privacy_locked && !t.model.is_empty() && t.model != model)
-            .filter(|_| {
-                let presets = self.active_presets();
-                match crate::provider::split(&config.providers, model) {
-                    Some((provider, _)) => is_overflow_source(provider, presets),
-                    None => !model.contains('/'),
-                }
-            })
-            .map(|t| t.model);
-        let effective = thread_model.as_deref().unwrap_or(model);
-        if let Some((provider, _)) = crate::provider::split(&config.providers, effective) {
+        let effective = self.effective_model(&config, model);
+        if let Some((provider, _)) = crate::provider::split(&config.providers, &effective) {
             return provider.api == Api::Interactions;
         }
         if let Some(cached) = self.cached.lock().as_ref()
@@ -3923,6 +3984,76 @@ impl ResponsesClient for RoutedClient {
             config.providers.as_slice(),
             [only] if only.api == Api::Interactions
         )
+    }
+
+    fn reasoning_replay(&self, model: &str) -> river_pilot_harness::compaction::ReasoningReplay {
+        use river_pilot_harness::compaction::ReasoningReplay;
+
+        let config = self.core.state.config.lock().clone();
+        let effective = self.effective_model(&config, model);
+        let settings = config
+            .model_info(&effective)
+            .windows
+            .remove(&config.window(&effective, self.window).to_string())
+            .unwrap_or_default();
+        let resolved = match crate::provider::split(&config.providers, &effective) {
+            Some((provider, model_id)) => Some((provider, model_id)),
+            None => match config.providers.as_slice() {
+                [only] => Some((only, effective.as_str())),
+                _ => self
+                    .core
+                    .state
+                    .catalog
+                    .known_provider(&config, &effective)
+                    .map(|provider| (provider, effective.as_str())),
+            },
+        };
+        let Some((provider, model_id)) = resolved else {
+            return ReasoningReplay::All;
+        };
+        let owned_by = if matches!(provider.api, Api::Responses | Api::Chat)
+            && provider.has_owner_dialects()
+        {
+            let Some(owner) = self.core.state.catalog.resolved_owner(provider, model_id) else {
+                return ReasoningReplay::All;
+            };
+            owner
+        } else {
+            None
+        };
+        if let Some(cached) = self.cached.lock().as_ref()
+            && cached.settings == settings
+            && provider_replay_matches(&cached.route.provider, provider)
+            && cached.route.model == model_id
+            && (!provider.has_owner_dialects() || cached.route.owned_by == owned_by)
+        {
+            let wire_model = cached
+                .settings
+                .model_id
+                .as_deref()
+                .unwrap_or(&cached.route.model);
+            return cached.client.reasoning_replay(wire_model);
+        }
+        match provider.api {
+            Api::Messages => ReasoningReplay::Messages,
+            Api::Interactions => ReasoningReplay::Interactions,
+            Api::Responses | Api::Chat => {
+                let wire_model = settings.model_id.as_deref().unwrap_or(model_id);
+                let dialect = provider.dialect_for(wire_model, owned_by.as_deref());
+                match provider.api {
+                    Api::Responses => ReasoningReplay::Responses {
+                        source: dialect.reasoning_source(),
+                        reasoning_text: dialect.reasoning_text,
+                    },
+                    Api::Chat => ReasoningReplay::Chat {
+                        source: dialect.reasoning_source(),
+                        reasoning_text: dialect.reasoning_text,
+                        open_router_model: dialect.open_router.then(|| wire_model.to_owned()),
+                    },
+                    Api::Messages | Api::Interactions => unreachable!(),
+                }
+            }
+        }
     }
 }
 

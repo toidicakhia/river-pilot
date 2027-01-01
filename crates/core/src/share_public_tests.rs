@@ -475,6 +475,7 @@ async fn h_delete_share(
 ) -> impl IntoResponse {
     let mut s = st.lock();
     if !check_auth(&headers, s.required_bearer.as_deref()) {
+        s.unauthorized_hits += 1;
         return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
     }
     s.delete_hits += 1;
@@ -501,6 +502,7 @@ async fn h_revoke_by_source(
 ) -> impl IntoResponse {
     let mut s = st.lock();
     if !check_auth(&headers, s.required_bearer.as_deref()) {
+        s.unauthorized_hits += 1;
         return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
     }
     s.revoke_by_source_hits += 1;
@@ -2257,5 +2259,115 @@ async fn pre_commit_revoke_by_source_pre_auth_crash_fence_and_p2_hardening() -> 
             .is_none(),
         "Stop must clear pending share_digests"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_401_while_signed_in_stays_bounded_and_wakes_on_real_sign_in_change() -> Result<()> {
+    let (srv, _) = start_mock_server().await?;
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    std::fs::write(ws.path().join("rota.md"), "# Lunch rota\n")?;
+    let core = make_core(root.path(), vec![make_provider(&srv)])?;
+    let tid = create_thread(&core, "Bounded 401 Revoke", ws.path())?;
+    let creator_v1 = make_jwt_jti("https://api.acme.example", "u1", "v1");
+    let creator_v2 = make_jwt_jti("https://api.acme.example", "u1", "v2");
+    sign_in_account_tokens(&core, "acme", vec![creator_v1, creator_v2.clone()]).await?;
+
+    let live = publish_live(&core, &tid, "rota.md").await?;
+    let share_id = live["id"].as_str().unwrap().to_owned();
+    assert_eq!(live["state"], "active");
+
+    // Also park a second `pending_revoke` share whose provider is missing so we prove a parked
+    // share cannot cause same-epoch token renewals to bypass backoff via `kick_pending_revokes`.
+    {
+        let store = core.state.store.lock();
+        store.conn.execute(
+            "INSERT INTO artifact_shares(
+                id, host, thread_id, provider, source_key, target_kind, target_ref,
+                canonical_path, resolution_cwd, title, remote_id, url, audience_kind,
+                audience_label, audience_json, live_sync, revision, sha256, state,
+                revoked_at_ms, revoke_generation, upload_in_flight, audience_change_in_flight,
+                updated_at, upload_uncertain, confirmed_paths, images_json, moderation_state
+            ) VALUES(
+                'parked-missing-share', '', ?1, 'removed-missing-provider', 'src-missing', 'file', 'rota.md',
+                '', '', 'Missing Provider Share', 'rem-missing', '', 'anyone_with_link',
+                'Anyone with the link', '[]', 0, 1, 'abc', 'pending_revoke',
+                1000, 1, 0, 0,
+                '2026-01-01T00:00:00Z', 0, '[]', '', ''
+            )",
+            [&tid],
+        )?;
+    }
+    let parked_outcome =
+        crate::artifact_shares::execute_remote_revoke_once(&core, "parked-missing-share").await?;
+    assert_eq!(
+        parked_outcome,
+        crate::artifact_shares::RevokeOutcome::ProviderMissing("removed-missing-provider".into())
+    );
+    assert!(core.state.shares.is_revoke_parked("parked-missing-share"));
+
+    // Force every revoke attempt to receive HTTP 401 even after token renewal while signed in.
+    srv.state.lock().required_bearer = Some("never-matches".into());
+    let unauth_before = srv.state.lock().unauthorized_hits;
+
+    let pending = wf(&core, &tid, "share_revoke", json!({ "id": share_id })).await?["share"].take();
+    assert_eq!(pending["state"], "pending_revoke");
+
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let hits_in_3s = srv.state.lock().unauthorized_hits - unauth_before;
+    assert!(
+        (2..=10).contains(&hits_in_3s),
+        "expected bounded 401 revoke retries over 3s (2..=10), got {hits_in_3s}"
+    );
+    assert!(
+        core.state.shares.is_revoke_parked("parked-missing-share"),
+        "same-epoch token renewal must not unpark missing-provider revokes"
+    );
+
+    // Wait for attempt #3 (total >= 8 hits) so the worker enters its 5s backoff sleep,
+    // then verify a real sign-in epoch change wakes it well before the 5s timer expires.
+    for _ in 0..200 {
+        if srv.state.lock().unauthorized_hits - unauth_before >= 8 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        srv.state.lock().unauthorized_hits - unauth_before >= 8,
+        "revoke worker did not reach 5s backoff stage in time"
+    );
+    let backoff_entered = tokio::time::Instant::now();
+    let creator_v3 = make_jwt_jti("https://api.acme.example", "u1", "v3");
+    srv.state.lock().required_bearer = Some(creator_v3.clone());
+    sign_in_account(&core, "acme", &creator_v3).await?;
+    let mut revoked = None;
+    for _ in 0..500 {
+        let shares = wf(
+            &core,
+            &tid,
+            "share_list",
+            json!({ "publicSnapshots": true, "includeRevoked": true }),
+        )
+        .await?["shares"]
+            .take();
+        if let Some(found) = shares
+            .as_array()
+            .and_then(|arr| arr.iter().find(|s| s["id"] == share_id))
+            .filter(|s| s["state"] == "revoked")
+        {
+            revoked = Some(found.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let revoked = revoked.expect("share did not settle to revoked after sign-in change");
+    let wake_elapsed = backoff_entered.elapsed();
+    assert_eq!(revoked.get("revokeError"), None);
+    assert!(
+        wake_elapsed < std::time::Duration::from_secs(4),
+        "real sign-in epoch change must wake 5s-backed-off revoke before timer expires (took {wake_elapsed:?})"
+    );
+    core.state.agent.shutdown();
     Ok(())
 }
