@@ -122,7 +122,10 @@ chosen in `decision.toml` (or **Settings → Agent → Model**) and approval
 decisions are turned on. Once both are set, each pending request that would
 otherwise ask you — a shell command, file edit or simulator app action the
 Permissions policy holds, in a running turn — sends one small request to that
-model under the chosen provider's key or sign-in. The request holds:
+model under the chosen provider's key or sign-in: on the provider's chat API,
+or its OpenAI Decisions API (`POST <baseUrl>/decisions`, the same request as
+the choice question's `input`) for a decision model the provider does not
+list. The request holds:
 
 - the request text the card would show: the tool name and its arguments, or
   the simulator approval prompt, at most 12 KiB (a longer request stays with
@@ -136,12 +139,13 @@ model under the chosen provider's key or sign-in. The request holds:
 It sends nothing else: no other messages, tool output, attachments, other
 threads, file contents or credentials. The request carries no prompt cache
 key or conversation id, and a Responses or Interactions request keeps nothing
-(`store: false`). The model returns only a short allow/ask answer; a result is
-used only when the setting and model are still the same when it arrives. River
-Pilot keeps no prompt or response text: an allowed request records a local
-`decision_model` journal entry with its rule, tool and the model's reason (at
-most 240 characters, control characters removed), and failures go only to the
-daemon's debug log. No analytics event is sent for it. Turning approval
+(`store: false`). The model returns only a short allow/ask answer (a Decisions
+API reply is a choice and its probability); a result is used only when the
+setting and model are still the same when it arrives. River Pilot keeps no
+prompt or response text: an allowed request records a local `decision_model`
+journal entry with its rule, tool and the model's reason or allow probability
+(at most 240 characters, control characters removed), and failures go only to
+the daemon's debug log. No analytics event is sent for it. Turning approval
 decisions off stops future requests; a request already sent cannot be recalled.
 
 The window itself loads nothing from the internet and contacts no

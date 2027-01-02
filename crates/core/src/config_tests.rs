@@ -16,7 +16,7 @@ use serde_json::json;
 use river_pilot_harness::{Auto, Credential};
 
 use crate::config::{
-    Config, Editor, EnterAction, Host, Hosts, StatusBar, WorktreeLocation, load,
+    Config, DecisionApi, Editor, EnterAction, Host, Hosts, StatusBar, WorktreeLocation, load,
     managed_worktree_directory, patch_file, patch_file_where,
 };
 
@@ -227,9 +227,11 @@ fn the_decision_model_lives_in_its_own_file_and_is_off_by_default() {
     let config = load(&path).unwrap();
     assert_eq!(config.decision.model, "");
     assert!(!config.decision.approvals);
+    assert_eq!(config.decision.api, DecisionApi::Auto);
     assert!(!setting.exists());
     assert_eq!(Config::closed().decision.model, "");
     assert!(!Config::closed().decision.approvals);
+    assert_eq!(Config::closed().decision.api, DecisionApi::Auto);
     assert!(!Config::fail_closed().decision.approvals);
 
     let config = patch_file(
@@ -247,14 +249,27 @@ fn the_decision_model_lives_in_its_own_file_and_is_off_by_default() {
     let saved = fs_err::read_to_string(&setting).unwrap();
     assert!(saved.contains("model = \"ollama/qwen3:8b\""), "{saved}");
     assert!(saved.contains("approvals = true"), "{saved}");
+    assert!(saved.contains("api = \"auto\""), "{saved}");
     let loaded = load(&path).unwrap();
     assert_eq!(loaded.decision.model, "ollama/qwen3:8b");
     assert!(loaded.decision.approvals);
+    assert_eq!(loaded.decision.api, DecisionApi::Auto);
 
-    // A partial patch keeps the other field.
+    // A partial patch keeps the other fields, and a manual decision model can
+    // choose the Decisions API explicitly.
     let loaded = patch_file(&path, json!({"decision": {"approvals": false}})).unwrap();
     assert_eq!(loaded.decision.model, "ollama/qwen3:8b");
     assert!(!loaded.decision.approvals);
+    let loaded = patch_file(
+        &path,
+        json!({"decision": {"api": "decisions", "model": "localhost-3425/codiv/pplx-decider-v1.3"}}),
+    )
+    .unwrap();
+    assert_eq!(loaded.decision.api, DecisionApi::Decisions);
+    assert_eq!(
+        loaded.decision.model,
+        "localhost-3425/codiv/pplx-decider-v1.3"
+    );
 
     let error = format!(
         "{:#}",

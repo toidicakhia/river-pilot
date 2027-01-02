@@ -8,6 +8,8 @@ const completionInclude = (model: ModelOption) =>
   Boolean(model.nextMessage || model.nextMessageCompatible);
 const completionRecommended = (model: ModelOption) => Boolean(model.nextMessage);
 
+type Choice = { id: string; label: string; fast: boolean; manual?: boolean };
+
 export function CompletionModelPicker({
   catalog,
   labels,
@@ -21,6 +23,7 @@ export function CompletionModelPicker({
   listLabel = 'Completion models',
   include = completionInclude,
   recommended = completionRecommended,
+  manual = false,
 }: {
   catalog: ModelList | null | undefined;
   labels: ReadonlyMap<string, string>;
@@ -34,6 +37,8 @@ export function CompletionModelPicker({
   listLabel?: string;
   include?: (model: ModelOption) => boolean;
   recommended?: (model: ModelOption) => boolean;
+  /** Offer a typed `<provider>/<model>` not in the list when none matches. */
+  manual?: boolean;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -41,7 +46,7 @@ export function CompletionModelPicker({
   const [query, setQuery] = useState<string | null>(null);
   const [highlight, setHighlight] = useState<string>();
   const open = query !== null;
-  const choices = useMemo(() => {
+  const choices = useMemo<Choice[]>(() => {
     // The shared catalog retains stale rows across a failed provider refresh.
     const failed = new Set(catalog?.errors.map((error) => error.endpoint));
     const offered = new Map<string, boolean>();
@@ -57,12 +62,22 @@ export function CompletionModelPicker({
   }, [catalog, labels, include, recommended, emptyLabel]);
   const selected = choices.find((item) => item.id === value);
   const terms = searchTerms(query ?? '');
-  const matches = terms.length
+  const listed = terms.length
     ? choices.filter((item) => {
         const text = fold(`${item.label} ${item.id}`);
         return item.id && terms.every((term) => text.includes(term));
       })
     : choices;
+  const typed = (query ?? '').trim();
+  const manualChoice: Choice | undefined =
+    manual &&
+    typed.length > 0 &&
+    typed.includes('/') &&
+    !/\s/.test(typed) &&
+    !choices.some((item) => item.id === typed)
+      ? { id: typed, label: `Use “${typed}”`, fast: false, manual: true }
+      : undefined;
+  const matches = manualChoice ? [...listed, manualChoice] : listed;
   const active =
     matches.find((item) => item.id === highlight) ?? (terms.length ? matches[0] : undefined);
   function finish(next?: string) {
@@ -183,6 +198,7 @@ export function CompletionModelPicker({
               >
                 {item.label}
                 {item.fast && <small>Recommended</small>}
+                {item.manual && <small>Not listed</small>}
               </div>
             ))}
           </div>

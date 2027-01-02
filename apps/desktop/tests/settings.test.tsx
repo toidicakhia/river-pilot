@@ -1389,6 +1389,22 @@ it('offers the decision model only when the host supports it and saves its model
   });
   vi.mocked(action).mockClear();
 
+  // A decision model the provider does not list is typed by hand: the picker
+  // offers the typed `<provider>/<model>` reference when nothing else matches.
+  await act(async () => picker.click());
+  const search = () => container.querySelector<HTMLInputElement>('.completion-options input')!;
+  await type(search(), 'localhost-3425/codiv/pplx-decider-v1.3');
+  expect(completionOptions().map((item) => item.dataset.value)).toEqual([
+    'localhost-3425/codiv/pplx-decider-v1.3',
+  ]);
+  expect(completionOptions()[0].textContent).toContain('Use “localhost-3425/codiv/pplx-decider-v1.3”');
+  await press(search(), 'Enter');
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { decision: { model: 'localhost-3425/codiv/pplx-decider-v1.3' } },
+  });
+  vi.mocked(action).mockClear();
+
   await renderSettings({ ...config, decision: { model: 'chat/qwen3:8b', approvals: false } });
   await go('Agent');
   const enabled = container.querySelector<HTMLInputElement>(

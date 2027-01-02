@@ -93,14 +93,25 @@ model and turn approval decisions on. The choice is `decision.toml` beside
 `config.toml`:
 
 ```toml
-model = "ollama/qwen3:8b"   # any listed <provider>/<model>, remote or local
+model = "ollama/qwen3:8b"   # any <provider>/<model> reference, remote or local
 approvals = true
+# api = "auto"              # auto | chat | decisions
 ```
 
-`model` is a listed `<provider>/<model>` reference, including a local server
-such as Ollama or LM Studio and remote providers you signed in to; a model
-that is no longer listed leaves it off, never another model. The host that
-runs a thread uses its own `decision.toml`, as it does for its other settings.
+`model` is a `<provider>/<model>` reference, including a local server such as
+Ollama or LM Studio and remote providers you signed in to. Pick a listed model
+from the list, or type a full reference the provider does not list in the
+picker — for example `localhost-3425/codiv/pplx-decider-v1.3` for Codiv's
+decision models through a magpie gateway. A listed model is asked on its
+provider's chat API; a reference the provider does not list is asked on its
+OpenAI Decisions API (`POST <baseUrl>/decisions`) with one choice question,
+`allow` or `ask`. `api = "decisions"` asks even a listed model there (for a
+provider such as Codiv that lists decision-only models); `api = "chat"` keeps
+to the chat API only and leaves unlisted references off. A Decisions API
+answer allows only when it chooses `allow` with at least 0.8 probability of
+`allow`; anything less leaves the approval to you. The configured reference is
+never switched to another model. The host that runs a thread uses its own
+`decision.toml`, as it does for its other settings.
 
 The decision model only sees requests that would otherwise ask you: turn
 **File edits** or **Shell commands** to **Ask first** under Permissions. It
@@ -118,7 +129,8 @@ with the rest of the settings.
 
 An allowed request resolves its card with **Approved by decision model** and
 records a local `decision_model` journal entry naming the rule, the tool and
-the model's short reason; the request text is not copied into the journal.
+the model's short reason (or the Decisions API's allow probability); the
+request text is not copied into the journal.
 What the request sends to the model is listed in [Privacy](privacy.md#what-leaves-your-machine).
 
 The setting applies to every thread on this host, whatever project its

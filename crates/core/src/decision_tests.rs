@@ -17,7 +17,7 @@ use tokio::{
 
 use crate::{
     app::{Core, Events, Install, NoopPlatform, State},
-    config::{Config, DecisionModel},
+    config::{Config, DecisionApi, DecisionModel},
     decision::{
         self, APPROVAL_TEXT_MAX, ApprovalReview, DECISION_TIMEOUT, DecisionReply, INSTRUCTIONS_MAX,
         REASON_MAX, USER_REQUEST_MAX, parse_reply, review_hook,
@@ -182,6 +182,14 @@ async fn stand(models: &'static [&'static str], reply: &'static str) -> Result<S
             if !status.is_success() {
                 return (status, String::new()).into_response();
             }
+            if path.ends_with("/decisions") {
+                return (
+                    status,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    reply.to_owned(),
+                )
+                    .into_response();
+            }
             let events = if path.ends_with("/chat/completions") {
                 let chunk = json!({
                     "id": "chatcmpl-decision",
@@ -232,6 +240,7 @@ async fn stand(models: &'static [&'static str], reply: &'static str) -> Result<S
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(answer.clone()))
         .route("/v1/responses", post(answer.clone()))
+        .route("/v1/decisions", post(answer.clone()))
         .route("/v1/messages", post(answer));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/v1", listener.local_addr()?);
@@ -301,6 +310,55 @@ fn only_exact_json_allow_or_ask_with_a_short_reason_is_accepted() {
         parse_reply(Some(unicode_ok.as_str())),
         DecisionReply::Allow { .. }
     ));
+}
+
+#[test]
+fn a_decisions_api_reply_allows_only_a_confident_allow_choice() {
+    let allow = |probability: f64| {
+        format!(
+            r#"{{"answers":[{{"type":"choice","name":"decision","choice":"allow","probabilities":[{{"value":"allow","probability":{probability}}},{{"value":"ask","probability":{}}}]}}]}}"#,
+            1.0 - probability
+        )
+    };
+    assert_eq!(
+        decision::parse_decisions_reply(&allow(0.97)),
+        Ok(DecisionReply::Allow {
+            reason: "Decisions API allow (probability 0.97)".to_owned()
+        })
+    );
+    // A confident allow exactly at the threshold is enough; below it, the
+    // answer leaves the request to the user.
+    assert!(matches!(
+        decision::parse_decisions_reply(&allow(decision::ALLOW_PROBABILITY_MIN)),
+        Ok(DecisionReply::Allow { .. })
+    ));
+    for probability in [0.79, 0.543, 0.0] {
+        assert_eq!(
+            decision::parse_decisions_reply(&allow(probability)),
+            Ok(DecisionReply::Ask),
+            "{probability}"
+        );
+    }
+    let ask = r#"{"answers":[{"type":"choice","name":"decision","choice":"ask","probabilities":[{"value":"allow","probability":0.02},{"value":"ask","probability":0.98}]}]}"#;
+    assert_eq!(decision::parse_decisions_reply(ask), Ok(DecisionReply::Ask));
+    // The answer named `decision` is the one read, wherever it sits.
+    let named = r#"{"answers":[{"type":"choice","name":"other","choice":"ask","probabilities":[{"value":"ask","probability":0.99}]},{"type":"choice","name":"decision","choice":"allow","probabilities":[{"value":"allow","probability":0.99}]}]}"#;
+    assert!(matches!(
+        decision::parse_decisions_reply(named),
+        Ok(DecisionReply::Allow { .. })
+    ));
+    for raw in [
+        "",
+        "not json",
+        "{}",
+        r#"{"answers":[]}"#,
+        r#"{"answers":[{"type":"predicate","name":"decision","probability":0.99}]}"#,
+        r#"{"answers":[{"type":"choice","name":"decision","choice":"allow"}]}"#,
+        r#"{"answers":[{"type":"choice","name":"decision","choice":"allow","probabilities":[{"value":"ask","probability":0.99}]}]}"#,
+        r#"{"answers":[{"type":"choice","name":"decision","choice":true,"probabilities":[{"value":"allow","probability":0.99}]}]}"#,
+    ] {
+        assert!(decision::parse_decisions_reply(raw).is_err(), "{raw}");
+    }
 }
 
 #[test]
@@ -395,6 +453,7 @@ async fn decision_model_allows_a_routine_shell_approval_without_a_thread_grant()
         DecisionModel {
             model: "chat/gpt-main".into(),
             approvals: true,
+            ..DecisionModel::default()
         },
     )?;
     let thread = thread(&core, root.path())?;
@@ -467,6 +526,151 @@ async fn decision_model_allows_a_routine_shell_approval_without_a_thread_grant()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_decision_model_is_asked_on_the_decisions_api() -> Result<()> {
+    let decisions_allow = r#"{"answers":[{"type":"choice","name":"decision","choice":"allow","probabilities":[{"value":"allow","probability":0.97},{"value":"ask","probability":0.03}],"confidence":0.89}],"model":"pplx-decider-v1.3"}"#;
+    for (reference, api, sent_model, name) in [
+        (
+            "chat/codiv/pplx-decider-v1.3",
+            DecisionApi::Auto,
+            "codiv/pplx-decider-v1.3",
+            "manual",
+        ),
+        (
+            "chat/gpt-main",
+            DecisionApi::Decisions,
+            "gpt-main",
+            "forced",
+        ),
+    ] {
+        let root = tempfile::tempdir()?;
+        let mut server = stand(&["gpt-main"], decisions_allow).await?;
+        let core = core_for(
+            &root,
+            vec![provider("chat", "chat", &server.url)],
+            DecisionModel {
+                model: reference.into(),
+                approvals: true,
+                api,
+            },
+        )?;
+        let thread = thread(&core, root.path())?;
+        let watch = review_hook::watch(&thread);
+        let call = tool_call(&core, &thread, name, river_pilot_harness::Class::Shell);
+        asked(&core, &thread, &format!("{thread}:{name}")).await;
+        let ((path, _, body), release) = next_posted(&mut server).await?;
+        assert_eq!(path, "/v1/decisions", "{reference}");
+        assert_eq!(body["model"], sent_model, "{reference}");
+        assert_eq!(body["questions"][0]["type"], "choice");
+        assert_eq!(body["questions"][0]["name"], "decision");
+        let choices: Vec<&str> = body["questions"][0]["choices"]
+            .as_array()
+            .expect("choices")
+            .iter()
+            .map(|choice| choice["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(choices, ["allow", "ask"]);
+        let payload: Value = serde_json::from_str(body["input"].as_str().unwrap())?;
+        assert_eq!(payload["kind"], "approval");
+        assert_eq!(payload["rule"], "shell");
+        assert!(payload["request"].as_str().unwrap().contains("cargo test"));
+        assert_eq!(payload["thread"]["title"], "Fix the build");
+        assert_eq!(payload["userRequest"], "Please run cargo test.");
+        assert_eq!(payload["instructions"], "Run tests inside the workspace.");
+        assert!(!body.to_string().contains("other-thread-secret-marker"));
+        let _ = release.send(StatusCode::OK);
+        assert!(settled(call).await);
+        tokio::time::timeout(Duration::from_secs(5), watch).await??;
+        let store = core.state.store.lock();
+        let item = crate::store::rows(
+            &store.conn,
+            "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.id')=?2",
+            [&thread, &format!("{thread}:{name}")],
+        )?
+        .pop()
+        .expect("resolved item");
+        assert_eq!(item["state"], "resolved");
+        assert_eq!(item["text"], "Approved by decision model");
+        assert!(store.thread(&thread)?.allowed.is_empty());
+        let journal = crate::store::rows(
+            &store.conn,
+            "SELECT data FROM journal WHERE thread_id=?1 AND kind='decision_model'",
+            [&thread],
+        )?;
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0]["tool"], "bash");
+        assert_eq!(journal[0]["rule"], "shell");
+        assert_eq!(
+            journal[0]["reason"],
+            "Decisions API allow (probability 0.97)"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn low_confidence_or_failed_decisions_api_replies_leave_the_user_in_charge() -> Result<()> {
+    for (status, reply) in [
+        (
+            StatusCode::OK,
+            r#"{"answers":[{"type":"choice","name":"decision","choice":"allow","probabilities":[{"value":"allow","probability":0.54},{"value":"ask","probability":0.46}]}]}"#,
+        ),
+        (
+            StatusCode::OK,
+            r#"{"answers":[{"type":"choice","name":"decision","choice":"ask","probabilities":[{"value":"allow","probability":0.01},{"value":"ask","probability":0.99}]}]}"#,
+        ),
+        (StatusCode::OK, "{}"),
+        (StatusCode::INTERNAL_SERVER_ERROR, ""),
+    ] {
+        let root = tempfile::tempdir()?;
+        let mut server = stand(&["gpt-main"], reply).await?;
+        let core = core_for(
+            &root,
+            vec![provider("chat", "chat", &server.url)],
+            DecisionModel {
+                model: "chat/codiv/pplx-decider-v1.3".into(),
+                approvals: true,
+                ..DecisionModel::default()
+            },
+        )?;
+        let thread = thread(&core, root.path())?;
+        let watch = review_hook::watch(&thread);
+        let call = tool_call(
+            &core,
+            &thread,
+            "run-tests",
+            river_pilot_harness::Class::Shell,
+        );
+        asked(&core, &thread, &format!("{thread}:run-tests")).await;
+        let ((path, _, _), release) = next_posted(&mut server).await?;
+        assert_eq!(path, "/v1/decisions");
+        let _ = release.send(status);
+        tokio::time::timeout(Duration::from_secs(5), watch).await??;
+        assert!(!call.is_finished(), "{status} {reply}");
+        // The user can still answer the pending approval.
+        core.state
+            .agent
+            .approve_in(&thread, &format!("{thread}:run-tests"), true)?;
+        assert!(settled(call).await, "{status} {reply}");
+        let store = core.state.store.lock();
+        let item = crate::store::rows(
+            &store.conn,
+            "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.id')=?2",
+            [&thread, &format!("{thread}:run-tests")],
+        )?
+        .pop()
+        .unwrap();
+        assert_eq!(item["text"], "Approved");
+        let journal = crate::store::rows(
+            &store.conn,
+            "SELECT data FROM journal WHERE thread_id=?1 AND kind='decision_model'",
+            [&thread],
+        )?;
+        assert!(journal.is_empty(), "{status} {reply}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_responses_provider_gets_no_store_cache_or_tools() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut server = stand(
@@ -480,6 +684,7 @@ async fn a_responses_provider_gets_no_store_cache_or_tools() -> Result<()> {
         DecisionModel {
             model: "stand/gpt-main".into(),
             approvals: true,
+            ..DecisionModel::default()
         },
     )?;
     let thread = thread(&core, root.path())?;
@@ -544,6 +749,7 @@ async fn ask_invalid_and_failed_decisions_leave_the_user_in_charge() -> Result<(
             DecisionModel {
                 model: "chat/gpt-main".into(),
                 approvals: true,
+                ..DecisionModel::default()
             },
         )?;
         let thread = thread(&core, root.path())?;
@@ -597,6 +803,7 @@ async fn a_user_answer_while_the_model_decides_wins_and_is_recorded_as_the_user(
         DecisionModel {
             model: "chat/gpt-main".into(),
             approvals: true,
+            ..DecisionModel::default()
         },
     )?;
     let thread = thread(&core, root.path())?;
@@ -647,6 +854,7 @@ async fn turning_the_setting_off_during_a_decision_leaves_the_approval_pending()
         DecisionModel {
             model: "chat/gpt-main".into(),
             approvals: true,
+            ..DecisionModel::default()
         },
     )?;
     let thread = thread(&core, root.path())?;
@@ -688,6 +896,7 @@ async fn no_decision_request_is_sent_for_grantable_only_guards_or_unconfigured_m
         DecisionModel {
             model: "chat/gpt-main".into(),
             approvals: true,
+            ..DecisionModel::default()
         },
     )?;
     let thread = thread(&core, root.path())?;
@@ -724,8 +933,10 @@ async fn no_decision_request_is_sent_for_grantable_only_guards_or_unconfigured_m
     assert!(server.posted.try_recv().is_err());
     core.state.config.lock().shared_daemon.enabled = false;
 
-    // An unlisted model is off; nothing is sent and the user answers.
+    // An unlisted model is off when only chat is allowed; nothing is sent
+    // and the user answers.
     core.state.config.lock().decision.model = "chat/not-listed".into();
+    core.state.config.lock().decision.api = DecisionApi::Chat;
     let watch = review_hook::watch(&thread);
     let call = tool_call(
         &core,
@@ -740,6 +951,25 @@ async fn no_decision_request_is_sent_for_grantable_only_guards_or_unconfigured_m
         .agent
         .approve_in(&thread, &format!("{thread}:unlisted"), true)?;
     assert!(settled(call).await);
+
+    // A model whose provider is not configured sends nothing either.
+    core.state.config.lock().decision.api = DecisionApi::Auto;
+    core.state.config.lock().decision.model = "missing/not-listed".into();
+    let watch = review_hook::watch(&thread);
+    let call = tool_call(
+        &core,
+        &thread,
+        "no-provider",
+        river_pilot_harness::Class::Shell,
+    );
+    asked(&core, &thread, &format!("{thread}:no-provider")).await;
+    tokio::time::timeout(Duration::from_secs(5), watch).await??;
+    assert!(server.posted.try_recv().is_err());
+    core.state
+        .agent
+        .approve_in(&thread, &format!("{thread}:no-provider"), true)?;
+    assert!(settled(call).await);
+    core.state.config.lock().decision.api = DecisionApi::Auto;
 
     // Approvals off: nothing is sent and the user answers.
     core.state.config.lock().decision.model = "chat/gpt-main".into();

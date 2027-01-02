@@ -1194,16 +1194,21 @@ export function Settings({
                         listLabel="Decision models"
                         include={everyModel}
                         recommended={noModelRecommended}
+                        manual
                       />
                       <p className="muted" id="decision-model-help">
                         A one-shot model that can approve routine requests instead of asking you.
                         It is off until you choose a model and turn on approval decisions under
-                        Permissions. It sees only requests that would otherwise ask you — set File
-                        edits or Shell commands to Ask first — and may allow only file edits, shell
-                        commands and simulator app actions you could already allow for the
-                        thread; restricted edits, sharing, outside-workspace actions and everything
-                        else still ask you. It never declines and never grants a rule for the whole
-                        thread. Requests through a ChatGPT sign-in count toward its usage.
+                        Permissions. Search and choose a listed model, or type a full
+                        provider/model reference for a decision model your provider does not list
+                        (for example localhost-3425/codiv/pplx-decider-v1.3), asked on the
+                        provider&apos;s Decisions API. It sees only requests that would otherwise
+                        ask you — set File edits or Shell commands to Ask first — and may allow
+                        only file edits, shell commands and simulator app actions you could
+                        already allow for the thread; restricted edits, sharing, outside-workspace
+                        actions and everything else still ask you. It never declines and never
+                        grants a rule for the whole thread. Requests through a ChatGPT sign-in
+                        count toward its usage.
                       </p>
                     </>
                   )}

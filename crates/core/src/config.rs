@@ -1688,17 +1688,34 @@ impl NextMessage {
 }
 
 /// The model that may approve routine approval requests on its own, from
-/// `decision.toml` beside `config.toml`. Off until both `model` names a
-/// listed `<provider>/<model>` reference and `approvals` is true. A model
-/// that is not, or no longer, listed is off, never another model.
+/// `decision.toml` beside `config.toml`. Off until `model` names a
+/// `<provider>/<model>` reference and `approvals` is true. A listed chat
+/// model is asked on its provider's chat API; a reference the provider does
+/// not list, such as Codiv's decision models through a magpie gateway, is
+/// asked on the provider's OpenAI Decisions API (`POST <base>/decisions`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct DecisionModel {
-    /// A listed `<provider>/<model>` reference. Empty, the default, is off.
+    /// A `<provider>/<model>` reference, chosen from the list or typed by
+    /// hand. Empty, the default, is off.
     pub model: String,
     /// Whether that model may answer routine approvals that would otherwise
     /// wait for the user. Off by default.
     pub approvals: bool,
+    /// Which API the model is asked on. Auto asks a listed chat model on its
+    /// chat API and any other reference on the Decisions API; `decisions`
+    /// always uses the Decisions API, `chat` only the chat API.
+    pub api: DecisionApi,
+}
+
+/// Which API the decision model is asked on (`DecisionModel::api`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionApi {
+    #[default]
+    Auto,
+    Chat,
+    Decisions,
 }
 
 impl_side_file!(pub DecisionModel, "decision.toml", "decision model");
