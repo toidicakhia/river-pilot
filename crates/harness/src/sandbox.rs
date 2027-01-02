@@ -28,6 +28,7 @@ pub const HELPER_FLAG: &str = "--river-pilot-shell-sandbox";
 pub(crate) enum Prepared {
     None,
     /// Wrap the command with `program args... --` before its own argv.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Wrap {
         program: PathBuf,
         args: Vec<OsString>,
