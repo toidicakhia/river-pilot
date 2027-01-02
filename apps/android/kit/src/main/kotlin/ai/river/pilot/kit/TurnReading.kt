@@ -123,85 +123,38 @@ object TurnReading {
                     if (kind == ToolKind.Other) name else kind.activity
                 }
             } ?: "Thinking"
-        val eventCount: Int
-        private val outcomes: List<String>
+        /** What `current` is, for its icon. */
+        val currentStep: WorkStep =
+            items.lastOrNull { it.isToolInFlight || (it.work?.unfinished ?: 0) > 0 }
+                ?.let { WorkStep.of(it.tool?.name ?: it.work?.lastTool) } ?: WorkStep.Thought
 
-        init {
-            val read = mutableSetOf<String>()
-            val edited = mutableSetOf<String>()
-            var commands = 0
-            var searches = 0
-            var otherTools = 0
-            var folded = 0
-            var events = 0
-            for (item in items) {
-                events += item.work?.events ?: 1
-                if (item.work != null) {
-                    folded += item.work.events
-                    continue
-                }
-                if (item.kind != ItemKind.Tool) continue
-                val tool = item.tool
-                val kind = tool?.let { ToolKind.from(it.name) }
-                when (kind) {
-                    ToolKind.Command -> commands++
-                    ToolKind.Read, ToolKind.Edit -> {
-                        val files = tool.namedArguments().paths()
-                        if (files.isEmpty()) otherTools++
-                        else if (kind == ToolKind.Read) read += files
-                        else edited += files
-                    }
-                    ToolKind.Search, ToolKind.Web -> searches++
-                    else -> otherTools++
-                }
-            }
-            eventCount = events
-            outcomes = buildList {
-                fun part(count: Int, verb: String, noun: String, plural: String = noun + "s") {
-                    if (count > 0) add("$verb $count " + if (count == 1) noun else plural)
-                }
-                part(read.size, "read", "file")
-                part(edited.size, "edited", "file")
-                part(commands, "ran", "command")
-                part(searches, "ran", "search", "searches")
-                part(otherTools, "used", "tool")
-                // The compact host row carries an event count, without the kinds of those steps.
-                val steps = if (isEmpty()) eventCount else folded
-                if (steps > 0) add(if (steps == 1) "1 step" else "$steps steps")
-            }
+        /** What the run does now. */
+        val now = WorkLine(currentStep, current)
+        val eventCount = items.sumOf { it.work?.events ?: 1 }
+
+        /** What the finished run did, from the steps held here. */
+        val line: WorkLine by lazy { WorkLine.of(items) }
+
+        /** Whether the host summed up some of the run, so `line` only counts those steps. */
+        val folded = items.any { it.work != null }
+
+        /** How long the run took, or has taken so far. Nothing for a finished one under a second. */
+        fun time(running: Boolean, nowMillis: Long): String? {
+            val from = start ?: return null
+            if (running) return clock((nowMillis - from).coerceAtLeast(1000))
+            return ((end ?: return null) - from).takeIf { it >= 1000 }?.let(::clock)
         }
+    }
 
-        fun elapsed(nowMillis: Long): String? =
-            start?.let { formatDuration(maxOf(end ?: nowMillis, nowMillis) - it) }?.takeIf { it.isNotEmpty() }
-
-        fun label(running: Boolean, nowMillis: Long): String {
-            val lead = if (running) {
-                elapsed(nowMillis)?.let { "$it so far" }
-            } else {
-                duration?.let { "Worked for $it" } ?: "Worked"
-            }
-            return (listOfNotNull(lead) + outcomes).joinToString(" · ")
-        }
-
-        /** Completed runs use the largest unit; live work shows an advancing clock. */
-        fun summaryLabel(running: Boolean, nowMillis: Long): String {
-            val lead =
-                if (running) {
-                    start?.let {
-                        val seconds = ((nowMillis - it + 500) / 1000).coerceAtLeast(1)
-                        val minutes = seconds / 60
-                        val clock = buildString {
-                            if (minutes >= 60) append("${minutes / 60}h ")
-                            if (minutes > 0) append("${(minutes % 60).toString().padStart(if (minutes >= 60) 2 else 1, '0')}m ")
-                            append("${(seconds % 60).toString().padStart(if (minutes > 0) 2 else 1, '0')}s")
-                        }
-                        "$clock so far"
-                    } ?: "Starting…"
-                } else {
-                    if (start != null && end != null) "Worked ${formatWorkLength((end - start).coerceAtLeast(1000))}"
-                    else "Worked"
-                }
-            return (listOf(lead) + outcomes).joinToString(" · ")
+    /** A length to the second, in digits that keep their places: "14s", "1m 03s", "2h 05m 10s". */
+    private fun clock(milliseconds: Long): String {
+        val seconds = (milliseconds + 500) / 1000
+        val minutes = seconds / 60
+        fun padded(value: Long) = value.toString().padStart(2, '0')
+        return when {
+            minutes >= 60 -> "${minutes / 60}h ${padded(minutes % 60)}m ${padded(seconds % 60)}s"
+            minutes > 0 -> "${minutes}m ${padded(seconds % 60)}s"
+            else -> "${seconds}s"
         }
     }
 
@@ -292,15 +245,15 @@ object TurnReading {
         return when {
             ms < 0 -> null
             ms < 1000 -> "${ms}ms"
-            ms < 60000 -> {
+            ms < 10_000 -> {
                 val tenths = (ms + 50) / 100
                 "${tenths / 10}.${tenths % 10}s"
             }
-            else -> "${ms / 60000}m ${ms / 1000 % 60}s"
+            else -> clock(ms)
         }
     }
 
-    private fun millis(at: String?): Long? =
+    internal fun millis(at: String?): Long? =
         try {
             at?.let { Instant.parse(it).toEpochMilli() }
         } catch (unparsed: DateTimeParseException) {

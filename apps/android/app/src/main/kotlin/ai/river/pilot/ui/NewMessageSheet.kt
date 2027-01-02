@@ -206,8 +206,8 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
         onRemove = { draftState.attachments = draftState.attachments - it },
         draftProblem = { MessageDraftProblem(draftState) },
         listFolder = store::listFolder,
-        modelMenu = { target, expanded, close, pill ->
-            DraftModelMenu(model, target, expanded, close, onChoose = { choose(target.withModel(it)) }, button = pill)
+        modelSheet = { target, close ->
+            DraftModelSheet(model, target, close) { choose(target.withModel(it)) }
         },
         retryStorage = if (storageProblem) ({ store.threadStarts.retryStorage() }) else null,
         pending = pending,
@@ -281,7 +281,7 @@ internal fun NewMessageDestination.NewMessageContent(
     draftProblem: @Composable () -> Unit,
     listFolder: suspend (String, String?) -> RemoteFolder,
     /** Wraps the model pill in its menu: the draft, whether it is open, and what closes it. */
-    modelMenu: @Composable (NewThreadOptions, Boolean, () -> Unit, @Composable () -> Unit) -> Unit,
+    modelSheet: @Composable (NewThreadOptions, () -> Unit) -> Unit,
     retryStorage: (() -> Unit)?,
     pending: List<QueuedThread>,
     queuedStart: @Composable (QueuedThread, String) -> Unit,
@@ -451,14 +451,13 @@ internal fun NewMessageDestination.NewMessageContent(
                                             Box(Modifier.weight(1f).padding(horizontal = 2.dp)) {
                                                 if (creation != null && (creation.settings != null || online && host?.snapshot?.capabilities?.modelSettings == true)) {
                                                     val settings = creation.settings
-                                                    modelMenu(creation, models && !locked && online, { models = false }) {
-                                                        ComposerModelPill(
-                                                            label = composerModelLabel(settings?.model.orEmpty(), settings?.effort, settings?.contextWindow, stringResource(R.string.destination_default_model)),
-                                                            enabled = !locked && online,
-                                                            onClick = { keyboard?.hide(); models = true },
-                                                            tag = "new-thread-model",
-                                                        )
-                                                    }
+                                                    ComposerModelPill(
+                                                        label = composerModelLabel(settings?.model.orEmpty(), settings?.effort, settings?.contextWindow, stringResource(R.string.destination_default_model)),
+                                                        enabled = !locked && online,
+                                                        onClick = { keyboard?.hide(); models = true },
+                                                        tag = "new-thread-model",
+                                                    )
+                                                    if (models && !locked) modelSheet(creation) { models = false }
                                                 }
                                             }
                                             ComposerSendButton(

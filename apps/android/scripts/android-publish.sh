@@ -35,6 +35,24 @@ finished() {
         '(.draft | not) and ([.assets[] | select(.name == $asset and .state == "uploaded")] | length == 1)' <<< "$1" > /dev/null
 }
 
+# GitHub refuses release creation from GITHUB_TOKEN when target_commitish
+# differs from main under .github/workflows/; skip a superseded main push
+# before any write because the newer push's run ships its changes.
+skip_if_superseded_main_push() {
+    [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = refs/heads/main ] || return 0
+    local main_sha
+    main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+    if [[ ! "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "Cannot resolve refs/heads/main to a commit SHA: $main_sha" >&2
+        exit 1
+    fi
+    if [ "$main_sha" != "$GITHUB_SHA" ]; then
+        echo "::notice::Skipping $tag: superseded by $main_sha; its changes ship with the newer run"
+        echo "RELEASE_SKIPPED=true" >> "${GITHUB_ENV:-/dev/null}"
+        exit 0
+    fi
+}
+
 published=$(release "$tag")
 if [ "$published" != null ]; then
     target=$(jq -r '.target_commitish' <<< "$published")
@@ -46,12 +64,14 @@ if [ "$published" != null ]; then
         echo "$tag is already published; keeping its APK"
     else
         # An earlier attempt stopped before the APK was up. Nothing points at it yet.
+        skip_if_superseded_main_push
         echo "$tag is unfinished; removing it and publishing again"
         gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
         published=null
     fi
 fi
 if [ "$published" = null ]; then
+    skip_if_superseded_main_push
     {
         echo "Built from $GITHUB_SHA."
         echo

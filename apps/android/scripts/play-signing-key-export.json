@@ -1,0 +1,6 @@
+{
+  "pepk_url": "https://www.gstatic.com/play-apps-publisher-rapid/signing-tool/prod/pepk.jar",
+  "pepk_sha256": "aaccc0774b240aa5304bdad2a49865e92f229ca73209ecb6eaafe75dc858e24e",
+  "recipient_sha256": "68171b09ba73ba1ccb6594ccc73ee09884a9a78b6afe0263b97d86c045602421",
+  "signing_certificate_sha256": "1e8f29d6078a21de082a0c185b6ad306942a5a6e03e1613ddad38f148fc469af"
+}

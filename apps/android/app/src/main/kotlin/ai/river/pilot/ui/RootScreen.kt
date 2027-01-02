@@ -102,8 +102,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -248,12 +246,7 @@ internal fun ReportScreen(model: AppModel, screen: Screen) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RootScreen(model: AppModel, sampleMode: SampleMode? = model.sampleMode) {
-    val uris = if (model.isSample) SampleUris else LocalUriHandler.current
-    CompositionLocalProvider(LocalUriHandler provides uris) { RootContent(model, sampleMode) }
-}
-
-private object SampleUris : UriHandler {
-    override fun openUri(uri: String) = Unit
+    AppLinks(sample = model.isSample) { RootContent(model, sampleMode) }
 }
 
 @Composable

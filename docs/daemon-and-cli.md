@@ -339,8 +339,10 @@ network) confinement on Linux and macOS ([Settings](settings.md#shell-sandbox)).
 
 `just daemon` cross-compiles the daemon for Linux x86_64 and aarch64 with
 `cargo-zigbuild` into `~/.local/share/river-pilot/daemon-dev`, where `just dev`
-points `RIVER_PILOT_DAEMON_DIR`; the desktop bundle ships them under
-`Resources/daemon/`.
+points `RIVER_PILOT_DAEMON_DIR`. Linux desktop packages bundle those binaries
+under `daemon/`; published macOS apps fetch and minisign-verify the matching
+Linux daemon archive on demand from the release and cache it locally (keeping
+`River-Pilot.dmg` under Chrome Safe Browsing's 50 MiB analysis limit).
 
 ## River Pilot CLI
 

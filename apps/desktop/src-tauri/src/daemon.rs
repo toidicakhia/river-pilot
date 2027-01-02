@@ -224,14 +224,16 @@ async fn install(
     force_protocol: bool,
 ) -> Result<()> {
     let steps = Steps::new(install::INSTALL_STEPS);
-    let installed = install::install(
+    let source = install::source()?;
+    let installed = install::install_with_source(
         target,
-        &install::binaries()?,
+        &source,
         config,
         install::Guard::Published {
             force: force_protocol,
         },
         &steps,
+        &river_pilot_core::host_install::Stoppable::default(),
     )
     .await?;
     steps.finish(&format!("Installed river-pilot-daemon on {host}"));

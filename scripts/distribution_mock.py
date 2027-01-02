@@ -234,7 +234,11 @@ class MockCommand:
         sha = os.environ.get("MOCK_MAIN_SHA", SHA)
         if count > 1:
             sha = os.environ.get("MOCK_MAIN_SHA_AT_PROMOTION", sha)
-        print(sha)
+        query = self.option("--jq") if "--jq" in self.args else None
+        if query is None:
+            self._emit_api_response(200, json.dumps({"object": {"sha": sha}}))
+        else:
+            print(sha)
 
     def api_create_release(self, injected_after=None):
         fields = {}
@@ -696,7 +700,13 @@ class MockCommand:
         if self.args[:1] == ["convert"]:
             if self.option("-format") != "UDZO" or "mounted" in self.state:
                 self.fail(f"Unexpected hdiutil convert: {self.args}")
-            Path(self.option("-o")).write_bytes(Path(self.args[1]).read_bytes())
+            out_path = Path(self.option("-o"))
+            mock_size = int(os.environ.get("MOCK_HDIUTIL_DMG_SIZE", "0"))
+            if mock_size > 0:
+                with out_path.open("wb") as handle:
+                    handle.truncate(mock_size)
+            else:
+                out_path.write_bytes(Path(self.args[1]).read_bytes())
             return
         if self.args[:1] != ["create"]:
             self.fail(f"Unexpected hdiutil command: {self.args}")

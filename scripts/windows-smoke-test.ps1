@@ -2,7 +2,10 @@
 .SYNOPSIS
 End-to-end Windows smoke test verifying desktop launch-check, desktop-driven
 `daemon start/status/stop` (supervise path), standalone daemon Named Pipe
-start/status/stop, side-by-side isolated profiles, and release artifacts.
+start/status/stop, side-by-side isolated profiles, release artifacts, and a
+silent install and uninstall. The installer runs only on GitHub's disposable
+runners, or with -Install: it replaces this user's shortcuts and startup entry
+of the same name.
 #>
 [CmdletBinding()]
 param(
@@ -12,7 +15,8 @@ param(
     [string]$ArtifactPrefix = "River-Pilot",
     [string]$DesktopExeName = "river-pilot.exe",
     [string]$DaemonExeName = "river-pilot-daemon.exe",
-    [string]$InstallerExeName = "river-pilot-installer.exe"
+    [string]$InstallerExeName = "river-pilot-installer.exe",
+    [switch]$Install = ($env:GITHUB_ACTIONS -eq "true")
 )
 
 Set-StrictMode -Version Latest
@@ -40,6 +44,7 @@ $homeA = Join-Path $scratch "profile-a"
 $homeB = Join-Path $scratch "profile-b"
 $homeDesktop = Join-Path $scratch "profile-desktop"
 $extractDir = Join-Path $scratch "extracted"
+$keepScratch = $false
 
 function Quote-Win32Arg {
     param([string]$Value)
@@ -271,6 +276,52 @@ try {
     $finalB = $finalBRes.Stdout | ConvertFrom-Json
     if (Get-JsonProp $finalB "running") { throw "daemon B still running after stop: $($finalBRes.Summary)" }
 
+    $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$ProductName"
+    # Where the installer remembers its folder, also after an uninstall.
+    $folderKey = "HKCU:\Software\River Pilot\$ProductName"
+    if (-not $Install) {
+        Write-Host "8. Skipping the installer: pass -Install to run it for this user."
+    }
+    elseif ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath $folderKey)) {
+        throw "$ProductName is or was installed for this user; the installer test needs a clean one"
+    }
+    else {
+        Write-Host "8. Installing silently with $setupExe, then uninstalling..."
+        $installDir = Join-Path $scratch "Installed App"
+        $uninstaller = Join-Path $installDir "uninstall.exe"
+        try {
+            # NSIS takes `/D=` and `_?=` last and unquoted, spaces and all.
+            $setup = Start-Process -FilePath $setupExe -ArgumentList "/S /D=$installDir" -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { throw "silent install failed with exit code $($setup.ExitCode)" }
+            foreach ($file in @($DesktopExeName, $DaemonExeName, $InstallerExeName, "THIRD-PARTY-NOTICES.txt", "bundle.json", "uninstall.exe")) {
+                if (-not (Test-Path -LiteralPath (Join-Path $installDir $file))) {
+                    throw "Silent install did not write $file"
+                }
+            }
+            if (-not (Test-Path -LiteralPath $uninstallKey)) { throw "Silent install did not register an uninstaller" }
+            $installedCheck = Invoke-WithProfile -ProfileHome $homeA -Exe (Join-Path $installDir $DesktopExeName) -Arguments @("--river-pilot-launch-check")
+            if ($installedCheck.ExitCode -ne 0) { throw "installed app failed its launch check: $($installedCheck.Summary)" }
+        }
+        finally {
+            # Also after a failure, which a throw from here would hide.
+            if (Test-Path -LiteralPath $uninstaller) {
+                # `_?=` keeps the uninstaller in place, so that its end is the end of its work.
+                $removal = Start-Process -FilePath $uninstaller -ArgumentList "/S _?=$installDir" -Wait -PassThru
+                if ($removal.ExitCode -ne 0) { Write-Warning "silent uninstall failed with exit code $($removal.ExitCode)" }
+            }
+            if (Test-Path -LiteralPath $uninstallKey) {
+                $keepScratch = $true
+                Write-Warning "$ProductName is still registered; its uninstaller is kept in $installDir"
+            }
+            else {
+                Remove-Item -LiteralPath $folderKey -Recurse -ErrorAction SilentlyContinue
+            }
+        }
+        if ($removal.ExitCode -ne 0) { throw "silent uninstall failed with exit code $($removal.ExitCode)" }
+        if (Test-Path -LiteralPath (Join-Path $installDir $DesktopExeName)) { throw "Uninstall left $DesktopExeName behind" }
+        if (Test-Path -LiteralPath $uninstallKey) { throw "Uninstall left its registration behind" }
+    }
+
     Write-Host "Windows smoke test PASSED!"
 }
 finally {
@@ -281,7 +332,7 @@ finally {
         try { $null = Invoke-WithProfile -ProfileHome $homeA -Exe $daemonExe -Arguments @("stop") } catch {}
         try { $null = Invoke-WithProfile -ProfileHome $homeB -Exe $daemonExe -Arguments @("stop") } catch {}
     }
-    if (Test-Path -LiteralPath $scratch) {
+    if (-not $keepScratch -and (Test-Path -LiteralPath $scratch)) {
         Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

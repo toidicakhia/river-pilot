@@ -122,35 +122,42 @@ internal fun SettingsScaffold(
 ) {
     BackHandler(onBack = onBack)
     Column(Modifier.fillMaxSize().background(RiverPilotPalette.page)) {
-        Box(
-            Modifier.fillMaxWidth()
-                .padding(horizontal = headerMargin, vertical = 6.dp)
-                .heightIn(min = RiverPilotMetrics.touchTarget)
-        ) {
-            HeaderButton(
-                "settings-back",
-                HeaderSlot.Single,
-                onBack,
-                Modifier.align(Alignment.CenterStart),
-            ) {
-                Icon(
-                    painterResource(R.drawable.ic_header_back),
-                    stringResource(R.string.inbox_back),
-                )
-            }
-            Text(
-                title,
-                Modifier.align(Alignment.Center).padding(horizontal = 52.dp).semantics {
-                    heading()
-                },
-                style = MaterialTheme.typography.titleMedium,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (action != null) Box(Modifier.align(Alignment.CenterEnd)) { action() }
-        }
+        PageHeader(title, onBack, action = action)
         content(Modifier.weight(1f))
+    }
+}
+
+/** A sheet page's title between a round Back or Close button and an optional action. */
+@Composable
+internal fun PageHeader(
+    title: String,
+    onNavigate: () -> Unit,
+    tag: String = "settings-back",
+    close: Boolean = false,
+    action: (@Composable () -> Unit)? = null,
+) {
+    Box(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = headerMargin, vertical = 6.dp)
+            .heightIn(min = RiverPilotMetrics.touchTarget)
+    ) {
+        HeaderButton(tag, HeaderSlot.Single, onNavigate, Modifier.align(Alignment.CenterStart)) {
+            Icon(
+                painterResource(
+                    if (close) R.drawable.ic_header_close else R.drawable.ic_header_back
+                ),
+                stringResource(if (close) R.string.model_close else R.string.inbox_back),
+            )
+        }
+        Text(
+            title,
+            Modifier.align(Alignment.Center).padding(horizontal = 52.dp).semantics { heading() },
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (action != null) Box(Modifier.align(Alignment.CenterEnd)) { action() }
     }
 }
 

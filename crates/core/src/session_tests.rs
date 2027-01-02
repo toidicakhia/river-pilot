@@ -3726,7 +3726,7 @@ async fn a_backend_operation_refuses_a_parameter_it_does_not_take() -> Result<()
     let refused = call("models", json!({"fresh": true})).await.unwrap_err();
     assert_eq!(
         format!("{refused:#}"),
-        "models takes refresh, host, threadId; it does not take fresh"
+        "models takes refresh, provider, host, threadId; it does not take fresh"
     );
     let refused = call("sounds", json!({"volume": 1})).await.unwrap_err();
     assert_eq!(
@@ -3922,6 +3922,8 @@ async fn peer_and_non_user_actors_are_restricted_to_backend_allowlist() -> Resul
         "ensure_sign_in",
         "provider_sharing",
         "provider_sharing_set",
+        "provider_referral",
+        "provider_referral_claim",
         "delete_local_history",
         "delete_local_history_status",
         "delete_local_history_retry",
@@ -4814,6 +4816,8 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "web_search_set_key",
         "web_search_remove_key",
         "provider_sharing_set",
+        "provider_referral",
+        "provider_referral_claim",
         #[cfg(river_pilot_chatgpt_sign_in)]
         "chatgpt_resets",
         #[cfg(river_pilot_chatgpt_sign_in)]
@@ -5044,6 +5048,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         Request::HandoffOffer {
             token: "tok".into(),
             has_flags: false,
+            has_no_trace: false,
         },
         Request::UsageEvents {},
         Request::ScriptEvent {
@@ -7338,6 +7343,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                         from,
                         through: None,
                         item,
+                        lean: false,
                     },
                     None,
                     policy.clone(),
@@ -15105,6 +15111,208 @@ async fn transcript_page_lean_compat_and_tool_output_backend_route() -> Result<(
     assert!(
         denied.is_err(),
         "private thread tool_output must be denied to peers without flag"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn transcript_range_lean_compat_local_and_linked_peer() -> Result<()> {
+    let (_root, core) = self::core()?;
+    let ws_dir = tempfile::tempdir()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let output = "range-line\n".repeat(400);
+    let pr_output = json!({
+        "pr": {"url": "https://github.com/acme/repo/pull/244", "state": "OPEN"},
+        "checks": "ok"
+    })
+    .to_string();
+    {
+        let mut store = core.state.store.lock();
+        store.create(
+            &id,
+            "Lean Range",
+            crate::model::Workspace {
+                cwd: ws_dir.path().display().to_string(),
+                repository: None,
+                remote: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+            },
+        )?;
+        store.event(&json!({"threadId": id, "kind": "item", "item": {
+            "id": "call-1",
+            "threadId": id,
+            "kind": "tool",
+            "state": "complete",
+            "text": format!("bash {{\"command\":\"pwd\"}}\n{output}"),
+            "tool": {"name": "bash", "arguments": {"command": "pwd"}, "output": output, "exitCode": 0}
+        }}))?;
+        store.event(&json!({"threadId": id, "kind": "item", "item": {
+            "id": "pr-call",
+            "threadId": id,
+            "kind": "tool",
+            "state": "complete",
+            "text": format!("pr_status {{}}\n{pr_output}"),
+            "tool": {"name": "pr_status", "arguments": {}, "output": pr_output}
+        }}))?;
+    }
+
+    // 1. Legacy wire JSON omitting `lean` (older window or linked peer) deserializes with
+    // `lean: false`, omits `"lean"` when re-serialized, and serves full output on both
+    // local (`Actor::User`) and linked (`Actor::Peer`) paths for span and single-item reads.
+    for (label, wire) in [
+        (
+            "span",
+            json!({"request": "transcript_range", "threadId": id, "from": 0}),
+        ),
+        (
+            "item",
+            json!({"request": "transcript_range", "threadId": id, "item": "call-1"}),
+        ),
+    ] {
+        let legacy: Request = serde_json::from_value(wire)?;
+        assert!(
+            !serde_json::to_string(&legacy)?.contains("\"lean\""),
+            "{label}: lean: false must be omitted on the wire for older daemons"
+        );
+        for actor in [Actor::User, Actor::Peer("remote-peer".into())] {
+            let full = handle(&core, actor, legacy.clone()).await?;
+            let call = full["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "call-1")
+                .unwrap();
+            assert_eq!(call["tool"]["output"], output);
+            assert!(call["tool"]["outputBytes"].is_null());
+        }
+    }
+
+    // 2. New wire JSON with `lean: true` serializes `"lean":true`, is ignored cleanly by an
+    // older daemon schema without a `lean` field, and strips completed tool output on a new
+    // daemon for both local and linked-peer callers (span + single-item), while `tool_output`
+    // fetches the full output on demand over the same linked-peer path.
+    #[derive(serde::Deserialize)]
+    #[serde(
+        tag = "request",
+        rename_all = "snake_case",
+        rename_all_fields = "camelCase"
+    )]
+    enum LegacyRequest {
+        TranscriptRange {
+            thread_id: String,
+            #[serde(default)]
+            from: Option<i64>,
+            #[serde(default)]
+            through: Option<i64>,
+            #[serde(default)]
+            item: Option<String>,
+        },
+    }
+
+    for lean_req in [
+        Request::TranscriptRange {
+            thread_id: id.clone(),
+            from: Some(0),
+            through: None,
+            item: None,
+            lean: true,
+        },
+        Request::TranscriptRange {
+            thread_id: id.clone(),
+            from: None,
+            through: None,
+            item: Some("call-1".into()),
+            lean: true,
+        },
+    ] {
+        let wire = serde_json::to_string(&lean_req)?;
+        assert!(wire.contains("\"lean\":true"));
+        // Older daemon ignores unknown `"lean"` and treats the request as full.
+        let LegacyRequest::TranscriptRange {
+            thread_id,
+            from,
+            through,
+            item,
+        } = serde_json::from_str(&wire)?;
+        assert_eq!(thread_id, id);
+        let older_daemon_reply = handle(
+            &core,
+            Actor::Peer("remote-peer".into()),
+            Request::TranscriptRange {
+                thread_id,
+                from,
+                through,
+                item,
+                lean: false,
+            },
+        )
+        .await?;
+        assert_eq!(older_daemon_reply["items"][0]["tool"]["output"], output);
+
+        for actor in [Actor::User, Actor::Peer("remote-peer".into())] {
+            let lean = handle(&core, actor, lean_req.clone()).await?;
+            let call = lean["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "call-1")
+                .unwrap();
+            assert!(call["tool"]["output"].is_null());
+            assert_eq!(call["tool"]["outputBytes"], json!(output.len()));
+            assert_eq!(call["text"], "");
+            if let Some(pr) = lean["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "pr-call")
+            {
+                assert!(pr["tool"]["output"].is_null());
+                assert_eq!(pr["tool"]["outputBytes"], json!(pr_output.len()));
+                assert_eq!(pr["tool"]["prUrl"], "https://github.com/acme/repo/pull/244");
+            }
+        }
+    }
+
+    // Expanding a lean call from a linked computer fetches full output via `tool_output`.
+    let peer_fetched = handle(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Backend {
+            method: "tool_output".into(),
+            params: json!({"threadId": id, "itemId": "call-1"}),
+        },
+    )
+    .await?;
+    assert_eq!(peer_fetched["output"], output);
+
+    // Private thread policy still applies to lean `TranscriptRange` from peers.
+    core.state.store.lock().set_flag(&id, "private", true)?;
+    let oss_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
+    };
+    assert!(
+        crate::session::handle_in_with_policy(
+            &core,
+            Actor::Peer("remote-peer".into()),
+            Request::TranscriptRange {
+                thread_id: id,
+                from: Some(0),
+                through: None,
+                item: None,
+                lean: true,
+            },
+            None,
+            oss_peer,
+        )
+        .await
+        .is_err(),
+        "private thread lean TranscriptRange must be denied to peers without flag"
     );
     Ok(())
 }

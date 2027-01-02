@@ -37,11 +37,11 @@ pub fn repository() -> &'static str {
 const PUBLIC_KEY: &str = include_str!("updater.pub");
 pub(crate) const PUBLIC_KEY_PLACEHOLDER: &str = "UPDATER_PUBLIC_KEY_PLACEHOLDER";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
-const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_COMPARE_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const USER_AGENT_VALUE: &str =
@@ -137,20 +137,20 @@ pub(crate) enum AssetTarget {
 /// loopback origins, optional tokens, and optional `gh` paths without mutating
 /// process-global environment variables.
 #[derive(Clone, Debug)]
-struct Transport {
-    github_origin: String,
-    api_origin: String,
-    https_only: bool,
+pub(crate) struct Transport {
+    pub(crate) github_origin: String,
+    pub(crate) api_origin: String,
+    pub(crate) https_only: bool,
     #[cfg(test)]
-    extra_allowed_hosts: Vec<String>,
-    token: Option<String>,
-    gh_binary: Option<PathBuf>,
-    max_metadata_bytes: u64,
-    max_archive_bytes: u64,
+    pub(crate) extra_allowed_hosts: Vec<String>,
+    pub(crate) token: Option<String>,
+    pub(crate) gh_binary: Option<PathBuf>,
+    pub(crate) max_metadata_bytes: u64,
+    pub(crate) max_archive_bytes: u64,
 }
 
 impl Transport {
-    fn production() -> Self {
+    pub(crate) fn production() -> Self {
         Self {
             github_origin: "https://github.com".to_owned(),
             api_origin: "https://api.github.com".to_owned(),
@@ -568,10 +568,28 @@ pub(crate) fn try_direct_release_file(
     max_bytes: u64,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Option<Vec<u8>>> {
-    let transport = Transport::production();
-    let repo = repository();
+    try_direct_release_file_with(
+        &Transport::production(),
+        repository(),
+        tag,
+        filename,
+        timeout,
+        max_bytes,
+        progress,
+    )
+}
+
+pub(crate) fn try_direct_release_file_with(
+    transport: &Transport,
+    repo: &str,
+    tag: &str,
+    filename: &str,
+    timeout: Duration,
+    max_bytes: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Option<Vec<u8>>> {
     let url = transport.direct_download_url(repo, tag, filename)?;
-    match download_direct_public(&transport, repo, &url, timeout, max_bytes, progress)? {
+    match download_direct_public(transport, repo, &url, timeout, max_bytes, progress)? {
         DirectOutcome::Ok(bytes) => Ok(Some(bytes)),
         DirectOutcome::Fallback { .. } => Ok(None),
     }
@@ -624,7 +642,11 @@ pub fn assets(tag: &str) -> Result<BTreeMap<String, String>> {
     assets_with(&Transport::production(), repository(), tag)
 }
 
-fn assets_with(transport: &Transport, repo: &str, tag: &str) -> Result<BTreeMap<String, String>> {
+pub(crate) fn assets_with(
+    transport: &Transport,
+    repo: &str,
+    tag: &str,
+) -> Result<BTreeMap<String, String>> {
     #[derive(Deserialize)]
     struct Release {
         #[serde(default)]
@@ -993,7 +1015,7 @@ fn fetch_api_json_with(
     }
 }
 
-fn fetch_asset_bytes_with(
+pub(crate) fn fetch_asset_bytes_with(
     transport: &Transport,
     repo: &str,
     direct_url: Option<&Url>,
@@ -1019,7 +1041,7 @@ fn fetch_asset_bytes_with(
     clippy::too_many_arguments,
     reason = "explicit transport, limits, optional temp file, and progress callback for direct-first downloads"
 )]
-fn download_asset_with(
+pub(crate) fn download_asset_with(
     transport: &Transport,
     repo: &str,
     direct_url: Option<&Url>,

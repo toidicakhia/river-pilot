@@ -8,7 +8,6 @@ app/src/main/kotlin/ai/river/pilot/ui/ConversationChrome.kt
 app/src/main/kotlin/ai/river/pilot/ui/DashboardScreens.kt
 app/src/main/kotlin/ai/river/pilot/ui/FloatingDock.kt
 app/src/main/kotlin/ai/river/pilot/ui/Licenses.kt
-app/src/main/kotlin/ai/river/pilot/ui/ModelSheet.kt
 app/src/main/kotlin/ai/river/pilot/ui/NewMessageSheet.kt
 app/src/main/kotlin/ai/river/pilot/ui/Pages.kt
 app/src/main/kotlin/ai/river/pilot/ui/Pictures.kt

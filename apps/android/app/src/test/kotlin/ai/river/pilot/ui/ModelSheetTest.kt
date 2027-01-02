@@ -9,7 +9,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
@@ -18,19 +17,18 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
-import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
-import androidx.compose.ui.test.isPopup
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.performTouchInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -114,7 +112,6 @@ class ModelSheetTest {
     private val chosen = mutableListOf<ModelSettings>()
     private val pins = mutableStateOf(emptyList<String>())
     private val saved = mutableStateOf<ModelSettings?>(null)
-    private var browsed = false
     private val catalog by lazy { mutableStateOf(largeCatalog()) }
 
     private fun showMenu(
@@ -122,29 +119,28 @@ class ModelSheetTest {
         running: Boolean = false,
         enabled: Boolean = true,
         draft: Boolean = false,
+        recent: List<String> = listOf("anthropic/claude-opus-4-6"),
     ) {
         val expanded = mutableStateOf(false)
         saved.value = settings
         compose.setContent {
             RiverPilotTheme {
-                ModelMenu(
-                    expanded.value,
-                    { expanded.value = false },
-                    ModelCatalog.Loaded(catalog.value),
-                    if (draft) saved.value else settings,
-                    pins.value,
-                    recent = listOf("anthropic/claude-opus-4-6"),
-                    onAll = { browsed = true },
-                    onChoose = {
+                TextButton({ expanded.value = true }, Modifier.testTag("open")) { Text("Open") }
+                if (expanded.value)
+                    ModelSheet(
+                        ModelCatalog.Loaded(catalog.value),
+                        if (draft) saved.value else settings,
+                        pins.value,
+                        recent,
+                        { pins.value = PinnedModels.toggle(pins.value, it) },
+                        onDismiss = { expanded.value = false },
+                        enabled = enabled,
+                        running = running,
+                        draft = draft,
+                    ) {
                         chosen.add(it)
                         saved.value = it
-                    },
-                    enabled = enabled,
-                    running = running,
-                    draft = draft,
-                ) {
-                    TextButton({ expanded.value = true }, Modifier.testTag("open")) { Text("Open") }
-                }
+                    }
             }
         }
         tag("open").performClick()
@@ -153,18 +149,10 @@ class ModelSheetTest {
     private fun showSheet(
         settings: ModelSettings = ModelSettings("openai/gpt-5.5", "xhigh", 1_000_000L)
     ) {
-        compose.setContent {
-            RiverPilotTheme {
-                ModelSheet(
-                    ModelCatalog.Loaded(catalog.value),
-                    settings,
-                    pins.value,
-                    { pins.value = PinnedModels.toggle(pins.value, it) },
-                    onDismiss = {},
-                    onChoose = chosen::add,
-                )
-            }
-        }
+        showMenu(settings)
+        tag("model-all").performScrollTo().performClick()
+        tag("model-sheet").assertIsDisplayed()
+        tag("model-menu").assertDoesNotExist()
     }
 
     private fun tag(tag: String) = compose.onNodeWithTag(tag)
@@ -173,9 +161,9 @@ class ModelSheetTest {
     fun theMenuSwitchesModelInOneTapAndKeepsSettingsTheNewOneTakes() {
         pins.value = listOf("openai/gpt-5.4")
         showMenu(ModelSettings("openai/gpt-5.5", "xhigh", 1_000_000L), running = true)
-        tag("model-busy-note").assertIsDisplayed()
         tag("model-openai/gpt-5.5").assertIsSelected()
-        compose.onNodeWithContentDescription("Pinned").assertExists()
+        compose.onNodeWithText("Pinned").assertExists()
+        compose.onNodeWithText("Applies from the next turn").assertExists()
         tag("model-google/gemini-model-9").assertDoesNotExist()
         tag("model-anthropic/claude-opus-4-6").performClick()
         tag("model-menu").assertDoesNotExist()
@@ -198,8 +186,7 @@ class ModelSheetTest {
         }
 
     private fun closeMenu() {
-        // The popup window is a little larger than the menu; its edge counts as outside.
-        compose.onNode(isPopup()).performTouchInput { click(Offset(2f, 2f)) }
+        tag("model-close").performClick()
         tag("model-menu").assertDoesNotExist()
     }
 
@@ -224,6 +211,73 @@ class ModelSheetTest {
         assertEquals(1, chosen.size)
     }
 
+    /** A thread's sheet, whose settings can change from elsewhere while it is open. */
+    private fun showThread(restoration: StateRestorationTester? = null) {
+        saved.value = ModelSettings("openai/gpt-5.5", "medium", null)
+        val open = mutableStateOf(true)
+        val content: @androidx.compose.runtime.Composable () -> Unit = {
+            RiverPilotTheme {
+                if (open.value)
+                    ModelSheet(
+                        ModelCatalog.Loaded(catalog.value),
+                        saved.value,
+                        pins.value,
+                        emptyList(),
+                        {},
+                        onDismiss = { open.value = false },
+                    ) {
+                        chosen.add(it)
+                    }
+            }
+        }
+        if (restoration == null) compose.setContent(content) else restoration.setContent(content)
+    }
+
+    @Test
+    fun closingAfterAnAdjustmentDoesNotUndoAModelChosenElsewhere() {
+        showThread()
+        effort(3)
+        saved.value = ModelSettings("anthropic/claude-opus-4-6", "low", null)
+        tag("model-anthropic/claude-opus-4-6").assertIsSelected()
+        tag("model-effort-value").assertTextEquals("Low")
+        closeMenu()
+        assertTrue(chosen.isEmpty())
+    }
+
+    @Test
+    fun anAdjustmentDoesNotReturnWithItsModel() {
+        showThread()
+        effort(3)
+        saved.value = ModelSettings("anthropic/claude-opus-4-6", "low", null)
+        tag("model-effort-value").assertTextEquals("Low")
+        saved.value = ModelSettings("openai/gpt-5.5", "high", null)
+        tag("model-effort-value").assertTextEquals("High")
+        closeMenu()
+        assertTrue(chosen.isEmpty())
+    }
+
+    @Test
+    fun anAdjustmentKeepsWhatWasChangedElsewhereOnTheSameModel() {
+        showThread()
+        effort(3)
+        saved.value = ModelSettings("openai/gpt-5.5", "low", 1_000_000L)
+        closeMenu()
+        assertEquals(listOf(ModelSettings("openai/gpt-5.5", "xhigh", 1_000_000L)), chosen)
+    }
+
+    @Test
+    fun anAdjustmentOutlivesARotation() {
+        val restoration = StateRestorationTester(compose)
+        showThread(restoration)
+        effort(3)
+        tag("window-1000000").performClick()
+        restoration.emulateSavedInstanceStateRestore()
+        tag("model-effort-value").assertTextEquals("Extra High")
+        tag("window-1000000").assertIsSelected()
+        closeMenu()
+        assertEquals(listOf(ModelSettings("openai/gpt-5.5", "xhigh", 1_000_000L)), chosen)
+    }
+
     @Test
     fun adjustedSettingsGoWithTheModelChosenNext() {
         showMenu()
@@ -236,9 +290,13 @@ class ModelSheetTest {
     fun anEffortChangeKeepsASavedWindowTheCatalogNoLongerLists() {
         showMenu(ModelSettings("openai/gpt-5.5", "medium", 272_000L))
         effort(2)
-        tag("model-all").performClick()
+        // Looking at the other models and coming back sends nothing and forgets nothing.
+        tag("model-all").performScrollTo().performClick()
+        tag("model-back").performClick()
+        tag("model-effort-value").assertTextEquals("High")
+        assertTrue(chosen.isEmpty())
+        closeMenu()
         assertEquals(listOf(ModelSettings("openai/gpt-5.5", "high", 272_000L)), chosen)
-        assertTrue(browsed)
     }
 
     @Test
@@ -323,12 +381,13 @@ class ModelSheetTest {
     }
 
     @Test
-    fun theSheetPinsModelsAtTheTopAndKeepsOlderOnesAway() {
+    fun aStarPinsAModelToTheFirstPageAndLeavesItsRowInPlace() {
         showSheet()
-        tag("model-section-pinned").assertDoesNotExist()
+        val row = tag("model-anthropic/claude-opus-4-6")
+        val before = row.getBoundsInRoot().top
         tag("pin-anthropic/claude-opus-4-6").assertIsOff().performClick()
-        tag("model-section-pinned").assertIsDisplayed()
         tag("pin-anthropic/claude-opus-4-6").assertIsOn()
+        assertEquals(before, row.getBoundsInRoot().top)
         assertTrue(chosen.isEmpty())
         val list = compose.onNode(hasScrollToNodeAction())
         list.performScrollToNode(hasTestTag("model-older"))
@@ -337,6 +396,52 @@ class ModelSheetTest {
         list.performScrollToNode(hasTestTag("model-openai/gpt-5.4"))
         tag("model-openai/gpt-5.4").performClick()
         assertEquals(listOf(ModelSettings("openai/gpt-5.4", "high", null)), chosen)
+        tag("model-sheet").assertDoesNotExist()
+        tag("open").performClick()
+        tag("model-section-pinned").assertExists()
+    }
+
+    @Test
+    fun aStarLeavesAnOlderModelsRowInPlaceUntilThePageIsOpenedAgain() {
+        showSheet()
+        val list = compose.onNode(hasScrollToNodeAction())
+        list.performScrollToNode(hasTestTag("model-older"))
+        tag("model-older").performClick()
+        list.performScrollToNode(hasTestTag("model-openai/gpt-5.4"))
+        val row = tag("model-openai/gpt-5.4")
+        val before = row.getBoundsInRoot().top
+        tag("pin-openai/gpt-5.4").performClick().assertIsOn()
+        assertEquals(before, row.getBoundsInRoot().top)
+        tag("model-back").performClick()
+        tag("model-all").performScrollTo().performClick()
+        compose
+            .onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasTestTag("pin-openai/gpt-5.4"))
+        tag("pin-openai/gpt-5.4").performClick().assertIsOff()
+    }
+
+    @Test
+    fun choosingAModelMovesTheTickAndNotTheListWhileTheSheetSlidesAway() {
+        showMenu(settings = null, draft = true)
+        val row = tag("model-anthropic/claude-opus-4-6")
+        val before = row.getBoundsInRoot().top - tag("model-menu").getBoundsInRoot().top
+        compose.mainClock.autoAdvance = false
+        row.performClick()
+        repeat(4) { compose.mainClock.advanceTimeByFrame() }
+        row.assertIsSelected()
+        assertEquals(before, row.getBoundsInRoot().top - tag("model-menu").getBoundsInRoot().top)
+        compose.mainClock.autoAdvance = true
+        tag("model-menu").assertDoesNotExist()
+    }
+
+    @Test
+    fun theFirstPageNamesOnlyTheSectionsItHasAndNeverCallsAFillerRecent() {
+        // Nothing pinned or used yet: the default and the newest models fill the list.
+        showMenu(recent = emptyList())
+        tag("model-section-suggested").assertExists()
+        tag("model-section-pinned").assertDoesNotExist()
+        tag("model-section-recent").assertDoesNotExist()
+        tag("model-openai/gpt-5.5").assertIsSelected()
     }
 
     @Test

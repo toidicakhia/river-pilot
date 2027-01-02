@@ -190,8 +190,6 @@ internal fun ConversationComposer(
     modelLabel: ComposerModelLabel? = null, canChooseModel: Boolean = false, onChooseModel: (() -> Unit)? = null,
     modelPickerOpen: Boolean = false,
     modelSaving: Boolean = false,
-    /** Wraps the model pill in the menu that opens from it. */
-    modelMenu: @Composable (pill: @Composable () -> Unit) -> Unit = { it() },
     dictation: DictationControls? = null,
     sendOptionsOpen: Boolean = false,
     onQueueAfterTurn: (() -> Unit)? = null,
@@ -273,14 +271,12 @@ internal fun ConversationComposer(
                         Box(Modifier.layoutId(ComposerSlot.ModelPill).clipToBounds()) { DictationMeter(session) }
                     } else if (showModelPill && canFitTwoRows) {
                         Box(Modifier.layoutId(ComposerSlot.ModelPill)) {
-                            modelMenu {
-                                ComposerModelPill(
-                                    label = checkNotNull(modelLabel),
-                                    enabled = canChooseModel,
-                                    onClick = checkNotNull(onChooseModel),
-                                    saving = modelSaving,
-                                )
-                            }
+                            ComposerModelPill(
+                                label = checkNotNull(modelLabel),
+                                enabled = canChooseModel,
+                                onClick = checkNotNull(onChooseModel),
+                                saving = modelSaving,
+                            )
                         }
                     }
                     Box(Modifier.layoutId(ComposerSlot.Trailing)) {

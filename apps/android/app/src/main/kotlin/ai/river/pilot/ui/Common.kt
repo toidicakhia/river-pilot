@@ -213,7 +213,8 @@ internal fun rememberDismissKeyboardOnScroll(): NestedScrollConnection {
     }
 }
 
-internal enum class FieldStyle { Outlined, Search, Dialog }
+/** [PageSearch] is a search on a sheet's grey page, filled like the cards under it. */
+internal enum class FieldStyle { Outlined, Search, PageSearch, Dialog }
 
 /** The search, dialog and message fields share their editing and accessibility behavior. */
 @Composable
@@ -231,10 +232,14 @@ internal fun RiverPilotTextField(
     keyboardActions: KeyboardActions = KeyboardActions.Default,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val search = fieldStyle == FieldStyle.Search
+    val search = fieldStyle == FieldStyle.Search || fieldStyle == FieldStyle.PageSearch
     val dialog = fieldStyle == FieldStyle.Dialog
     val colors = if (fieldStyle == FieldStyle.Outlined) OutlinedTextFieldDefaults.colors() else {
-        val fill = if (dialog) RiverPilotPalette.colors.control else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+        val fill = when (fieldStyle) {
+            FieldStyle.Dialog -> RiverPilotPalette.colors.control
+            FieldStyle.PageSearch -> RiverPilotPalette.card
+            else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+        }
         OutlinedTextFieldDefaults.colors(
             focusedContainerColor = fill, unfocusedContainerColor = fill,
             unfocusedBorderColor = Color.Transparent,

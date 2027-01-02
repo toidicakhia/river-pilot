@@ -163,8 +163,9 @@ the reason and what lifts it.
   [Install from source](#install-from-source).
 - Release `River Pilot.app` on an Apple silicon Mac, unsigned, laid out as
   `scripts/release.sh` signs it: `scripts/build-macos-app.sh <out-dir>`. It also
-  builds the Linux assets below, which the app bundles for `river-pilot daemon
-  install`.
+  builds the standalone Linux daemon/installer release assets beside the app
+  (published macOS apps fetch and minisign-verify the matching Linux daemon on
+  demand when linking a Linux host, keeping `River-Pilot.dmg` under 50 MiB).
 - Linux bundle: from `apps/desktop`, `pnpm run build`, then
   `pnpm exec tauri build --bundles deb` (or `appimage`). These packages are
   for development and tests; releases ship the Linux desktop as a signed

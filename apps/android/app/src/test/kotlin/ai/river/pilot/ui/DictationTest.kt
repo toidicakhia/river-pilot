@@ -560,7 +560,7 @@ class DictationTest : RiverPilotJourneyBase() {
         compose.runOnIdle { listening.triggerOnReadyForSpeech(Bundle()) }
         compose.onNodeWithContentDescription("Thread options").performClick()
         compose.onNodeWithTag("thread-model").performClick()
-        waitFor("model-sheet")
+        waitFor("model-menu")
         assertTrue(listening.isDestroyed)
         field.assertTextEquals("My draft")
     }

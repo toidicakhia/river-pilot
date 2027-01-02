@@ -24,8 +24,11 @@ FAKE_GH = textwrap.dedent(
     with open(state_path) as handle:
         state = json.load(handle)
     args = sys.argv[1:]
-    action = "list" if args[0] == "api" else args[1]
-    state["calls"].append(action if action == "list" else f"{action} {args[2]}")
+    if args[0] == "api" and "repos/example/repo/git/ref/heads/main" in args:
+        action = "main_ref"
+    else:
+        action = "list" if args[0] == "api" else args[1]
+    state["calls"].append(action if action in ("list", "main_ref") else f"{action} {args[2]}")
     count = sum(1 for call in state["calls"] if call.split()[0] == action)
 
     def save():
@@ -36,6 +39,11 @@ FAKE_GH = textwrap.dedent(
         save()
         sys.exit(f"gh: {action} failed: HTTP 502")
     releases = state["releases"]
+    if action == "main_ref":
+        assert args[1:] == ["repos/example/repo/git/ref/heads/main", "--jq", ".object.sha"], args
+        save()
+        print(state.get("main_sha", "a" * 40))
+        sys.exit()
     if action == "list":
         assert args[1:] == ["--paginate", "repos/example/repo/releases?per_page=100"], args
         save()
@@ -131,7 +139,16 @@ class AndroidPublishTest(unittest.TestCase):
     def state(self):
         return json.loads(self.state_path.read_text())
 
-    def publish(self, version_code, sha="a" * 40, apk_sha256="apk-digest", checksums_out=None):
+    def publish(
+        self,
+        version_code,
+        sha="a" * 40,
+        apk_sha256="apk-digest",
+        checksums_out=None,
+        event=None,
+        ref=None,
+        github_env=None,
+    ):
         env = {
             "PATH": self.path,
             "FAKE_GH_STATE": str(self.state_path),
@@ -141,6 +158,12 @@ class AndroidPublishTest(unittest.TestCase):
         }
         if checksums_out is not None:
             env["ANDROID_CHECKSUMS_OUT"] = str(checksums_out)
+        if event is not None:
+            env["GITHUB_EVENT_NAME"] = event
+        if ref is not None:
+            env["GITHUB_REF"] = ref
+        if github_env is not None:
+            env["GITHUB_ENV"] = str(github_env)
         return subprocess.run(
             [
                 str(SCRIPT),
@@ -359,6 +382,130 @@ class AndroidPublishTest(unittest.TestCase):
         assert missing.returncode != 0
         assert "neither SHA256SUMS nor" in missing.stderr
         assert not out.exists()
+
+    def test_main_push_skips_when_superseded_and_publishes_when_tip(self):
+        newer = "b" * 40
+        out = Path(self.directory.name) / "android-SHA256SUMS"
+        gh_env = Path(self.directory.name) / "github-env"
+        digest = hashlib.sha256(self.apk.read_bytes()).hexdigest()
+
+        # Superseded push on main skips cleanly with zero writes and no checksums file.
+        state = self.state()
+        state["main_sha"] = newer
+        self.write_state(state)
+        skipped = self.publish(
+            7,
+            apk_sha256=digest,
+            checksums_out=out,
+            event="push",
+            ref="refs/heads/main",
+            github_env=gh_env,
+        )
+        assert skipped.returncode == 0, skipped.stderr
+        assert f"superseded by {newer}; its changes ship with the newer run" in skipped.stdout
+        assert "RELEASE_SKIPPED=true" in gh_env.read_text().splitlines()
+        assert self.state()["releases"] == {}
+        assert not out.exists()
+
+        # Superseded push with an existing unfinished release skips without
+        # deleting the tag or uploaded assets.
+        unfinished_release = {
+            "tag_name": "river-pilot-android/7",
+            "target_commitish": "a" * 40,
+            "draft": True,
+            "body": "",
+            "assets": [{"name": ASSET, "state": "uploaded", "browser_download_url": "draft"}],
+        }
+        state = self.state()
+        state["releases"]["river-pilot-android/7"] = unfinished_release
+        self.write_state(state)
+        gh_env.write_text("")
+        calls_before = len(self.state()["calls"])
+        skipped_draft = self.publish(
+            7,
+            apk_sha256=digest,
+            checksums_out=out,
+            event="push",
+            ref="refs/heads/main",
+            github_env=gh_env,
+        )
+        assert skipped_draft.returncode == 0, skipped_draft.stderr
+        assert "RELEASE_SKIPPED=true" in gh_env.read_text().splitlines()
+        assert self.state()["releases"]["river-pilot-android/7"] == unfinished_release
+        assert "delete river-pilot-android/7" not in self.state()["calls"][calls_before:]
+        assert not out.exists()
+        state = self.state()
+        del state["releases"]["river-pilot-android/7"]
+        self.write_state(state)
+
+        # API error or invalid SHA fails loudly without setting RELEASE_SKIPPED.
+        gh_env.write_text("")
+        self.fail_next("main_ref")
+        failed = self.publish(
+            7, apk_sha256=digest, event="push", ref="refs/heads/main", github_env=gh_env
+        )
+        assert failed.returncode != 0
+        assert "RELEASE_SKIPPED=true" not in gh_env.read_text().splitlines()
+
+        state = self.state()
+        state["main_sha"] = "not-a-sha"
+        self.write_state(state)
+        bad_sha = self.publish(
+            7, apk_sha256=digest, event="push", ref="refs/heads/main", github_env=gh_env
+        )
+        assert bad_sha.returncode != 0
+        assert "RELEASE_SKIPPED=true" not in gh_env.read_text().splitlines()
+
+        # workflow_dispatch and release-* tag pushes ignore main tip and publish.
+        state = self.state()
+        state["main_sha"] = newer
+        self.write_state(state)
+        for version, event, ref in (
+            (7, "workflow_dispatch", "refs/heads/main"),
+            (8, "push", "refs/tags/release-2026.11"),
+        ):
+            res = self.publish(version, apk_sha256=digest, event=event, ref=ref)
+            assert res.returncode == 0, res.stderr
+            assert f"river-pilot-android/{version}" in self.state()["releases"]
+
+        # Tip push on main publishes normally.
+        gh_env.write_text("")
+        state = self.state()
+        state["main_sha"] = "a" * 40
+        self.write_state(state)
+        tip = self.publish(
+            9,
+            apk_sha256=digest,
+            checksums_out=out,
+            event="push",
+            ref="refs/heads/main",
+            github_env=gh_env,
+        )
+        assert tip.returncode == 0, tip.stderr
+        assert "RELEASE_SKIPPED=true" not in gh_env.read_text().splitlines()
+        assert "river-pilot-android/9" in self.state()["releases"]
+        assert out.exists()
+
+        # Retrying an already-published release after main advances still recovers
+        # ANDROID_CHECKSUMS_OUT without setting RELEASE_SKIPPED so attestation retries.
+        out.unlink()
+        gh_env.write_text("")
+        state = self.state()
+        state["main_sha"] = newer
+        self.write_state(state)
+        calls_before = len(self.state()["calls"])
+        retry = self.publish(
+            9,
+            apk_sha256=digest,
+            checksums_out=out,
+            event="push",
+            ref="refs/heads/main",
+            github_env=gh_env,
+        )
+        assert retry.returncode == 0, retry.stderr
+        assert "RELEASE_SKIPPED=true" not in gh_env.read_text().splitlines()
+        assert out.exists()
+        assert "create river-pilot-android/9" not in self.state()["calls"][calls_before:]
 
 
 if __name__ == "__main__":

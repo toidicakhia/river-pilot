@@ -127,8 +127,9 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         settled {
             model.store.transcript(key).items.any { it.id == item.id && it.tool?.outputBytes == 6L }
         }
-        compose.onNodeWithTag("work-${item.id}").performClick()
-        compose.onNodeWithTag("work-${item.id}").performSemanticsAction(SemanticsActions.OnLongClick)
+        compose
+            .onNodeWithTag("work-${item.id}")
+            .performSemanticsAction(SemanticsActions.OnLongClick)
         compose.onNodeWithTag("composer").assertExists()
         compose.onNodeWithContentDescription("Close work details").assertIsDisplayed()
         val details = compose.onNodeWithTag("work-details")
@@ -185,7 +186,9 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
                     it.threadId == key.thread && it.isToolInFlight
                 }
             )
-        compose.onNodeWithTag("work-${call.id}").performSemanticsAction(SemanticsActions.OnLongClick)
+        compose
+            .onNodeWithTag("work-${call.id}")
+            .performSemanticsAction(SemanticsActions.OnLongClick)
         compose.onNodeWithTag("cancel-tool-${call.id}").performScrollTo().performClick()
         assertEquals(
             key.thread to call.id,
@@ -577,7 +580,8 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("approve").assertIsEnabled()
     }
 
-    private fun inboxSpinner() = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+    private fun inboxSpinner() =
+        compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
 
     @Test
     fun pullingTheInboxKeepsCardsStillUntilTheNeedsReply() {
@@ -598,7 +602,9 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         waitFor("inbox-unavailable")
         inboxSpinner().assertDoesNotExist()
         host.holdNeeds = false
-        compose.onNodeWithText(RuntimeEnvironment.getApplication().getString(R.string.inbox_retry)).performClick()
+        compose
+            .onNodeWithText(RuntimeEnvironment.getApplication().getString(R.string.inbox_retry))
+            .performClick()
         settled { host.id in model.store.needsCurrent.value }
         inboxSpinner().assertDoesNotExist()
         compose.onNodeWithTag("inbox-unavailable").assertDoesNotExist()

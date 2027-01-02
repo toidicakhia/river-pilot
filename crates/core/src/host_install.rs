@@ -54,8 +54,13 @@ impl Stoppable {
             || self.0.load(std::sync::atomic::Ordering::SeqCst) != Self::STOPPED
     }
 
+    /// `true` once a cancel has stopped this install.
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::STOPPED
+    }
+
     /// Stops the install, if it may be stopped now.
-    pub(crate) fn stop(&self) -> bool {
+    pub fn stop(&self) -> bool {
         self.claim(Self::OPEN, Self::STOPPED)
     }
 

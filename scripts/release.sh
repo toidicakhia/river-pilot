@@ -939,6 +939,12 @@ package_downloads() {
     retry_apple "stapler staple River-Pilot.dmg" xcrun stapler staple "$dmg"
     xcrun stapler validate "$dmg"
     spctl --assess --type open --context context:primary-signature "$dmg"
+    local dmg_bytes dmg_safe_browsing_limit=52428800
+    dmg_bytes=$(gh_file_size "$dmg")
+    echo "River-Pilot.dmg size: $dmg_bytes bytes (Chrome Safe Browsing 50 MiB limit: $dmg_safe_browsing_limit bytes)"
+    if [ "$dmg_bytes" -gt "$dmg_safe_browsing_limit" ]; then
+      echo "::warning title=River-Pilot.dmg exceeds 50 MiB::River-Pilot.dmg is $dmg_bytes bytes (limit $dmg_safe_browsing_limit bytes); Chrome Safe Browsing skips DMG signature analysis and deep scanning above 50 MiB"
+    fi
   fi
 }
 
@@ -1119,6 +1125,26 @@ if [ "$mode" = validate ]; then
   exit 0
 fi
 
+# GitHub refuses POST /releases from GITHUB_TOKEN when target_commitish differs
+# from main under .github/workflows/; skip a superseded main push before its
+# first write because the newer push's run ships its changes. Once the main
+# channel is already published (auto_release=true), complete the paired
+# release-channel publish rather than silently skipping it.
+skip_if_superseded_main_push() {
+  [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = refs/heads/main ] && [ "$auto_release" != true ] || return 0
+  local main_sha
+  retry_gh_api "$out/main-ref.json" "repos/$GITHUB_REPOSITORY/git/ref/heads/main"
+  main_sha=$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' "$out/main-ref.json") || {
+    echo "Cannot resolve refs/heads/main to a commit SHA; refusing to skip or publish" >&2
+    exit 1
+  }
+  if [ "$main_sha" != "$RIVER_PILOT_COMMIT_SHA" ]; then
+    echo "::notice::Skipping $RIVER_PILOT_BUILD_ID ($channel): superseded by $main_sha; its changes ship with the newer run"
+    echo "RELEASE_SKIPPED=true" >> "${GITHUB_ENV:-/dev/null}"
+    exit 0
+  fi
+}
+
 if [ "$channel" = main ] || [ "$auto_release" = true ]; then
   require_forward_promotion
 else
@@ -1162,7 +1188,11 @@ if jq -e '. != null' "$out/release.json" > /dev/null; then
     echo "$tag already targets another commit; refusing to overwrite it" >&2
     exit 1
   }
+  if jq -e '.draft' "$out/release.json" > /dev/null; then
+    skip_if_superseded_main_push
+  fi
 else
+  skip_if_superseded_main_push
   create_draft_release
 fi
 build_release_id=$(jq -er '.id' "$out/release.json")
@@ -1313,6 +1343,23 @@ for file in \
   ${windows_downloads[@]+"${windows_downloads[@]}"}; do
   publish_signed "$file" copy_desktop_asset
 done
+# While Windows signing is on, nothing unsigned is published or promoted: neither
+# files left in a draft nor a release that was public before signing was on.
+if [ "${WINDOWS_SIGNING:-false}" = true ]; then
+  windows_files=()
+  for file in ${desktop_archives[@]+"${desktop_archives[@]}"} ${windows_downloads[@]+"${windows_downloads[@]}"}; do
+    case "$file" in */River-Pilot-windows-*) windows_files+=("$file") ;; esac
+  done
+  unsigned=$(python3 scripts/unsigned-windows-files.py ${windows_files[@]+"${windows_files[@]}"}) || {
+    printf 'Refusing to publish or promote %s: Windows signing is on, but these files are not signed:\n%s\n' "$tag" "$unsigned" >&2
+    if jq -e '.draft' "$out/release.json" > /dev/null; then
+      echo "Delete the draft release and run it again." >&2
+    else
+      echo "It is already public. To promote it anyway, switch Windows signing off first (docs/releasing.md)." >&2
+    fi
+    exit 1
+  }
+fi
 refresh_release
 asset_url() {
   jq -er --arg name "$1" '.assets[] | select(.name == $name and .state == "uploaded") | .url' "$out/release.json"
@@ -1525,6 +1572,13 @@ update_latest_release() {
   ' "$out/all-releases.json")
 
   if [ -n "$best_tag" ]; then
+    if [ "${WINDOWS_SIGNING:-false}" = true ]; then
+      retry_gh_download "$best_tag" "$out/ancestor" --pattern River-Pilot-windows-x86_64-setup.exe
+      python3 scripts/unsigned-windows-files.py "$out/ancestor/River-Pilot-windows-x86_64-setup.exe" > /dev/null || {
+        echo "Refusing to make $best_tag the latest release in place of withdrawn $current_latest_tag: Windows signing is on, and its installer is not signed. To do it anyway, switch Windows signing off first (docs/releasing.md)." >&2
+        exit 1
+      }
+    fi
     echo "::notice::$tag is missing ${missing_latest_downloads[*]}; moving latest release from withdrawn $current_latest_tag back to complete ancestor $best_tag"
     retry_gh_cmd "$best_tag" release edit "$best_tag" --repo "$GITHUB_REPOSITORY" --latest
     return

@@ -10,7 +10,6 @@ import ai.river.pilot.kit.ModelSettings
 import ai.river.pilot.kit.QuestionDraft
 import ai.river.pilot.ui.ApprovalContent
 import ai.river.pilot.ui.ModelCatalog
-import ai.river.pilot.ui.ModelMenu
 import ai.river.pilot.ui.ModelSheet
 import ai.river.pilot.ui.Note
 import ai.river.pilot.ui.QuestionContent
@@ -157,46 +156,26 @@ private val models =
 private val sampleCatalog = ModelCatalog.Loaded(models)
 
 @Composable
-internal fun SampleModelMenu(
-    expanded: Boolean,
-    onDismiss: () -> Unit,
-    settings: ModelSettings?,
-    pinned: List<String>,
-    onAll: () -> Unit,
-    onChoose: (ModelSettings) -> Unit,
-    running: Boolean = false,
-    draft: Boolean = false,
-    button: @Composable () -> Unit,
-) =
-    ModelMenu(
-        expanded,
-        onDismiss,
-        sampleCatalog,
-        settings,
-        pinned,
-        recent = listOf("openai/gpt-5.5"),
-        onAll,
-        onChoose,
-        running = running,
-        draft = draft,
-        button = button,
-    )
-
-@Composable
 internal fun SampleModelSheet(
     settings: ModelSettings?,
     pinned: List<String>,
     onPin: (String) -> Unit,
     onDismiss: () -> Unit,
-    query: String = "",
+    /** Opens on the page of all models, looking for this. */
+    query: String? = null,
+    running: Boolean = false,
+    draft: Boolean = false,
     onChoose: (ModelSettings) -> Unit,
 ) =
     ModelSheet(
         sampleCatalog,
         settings,
         pinned,
+        recent = listOf("openai/gpt-5.5"),
         onPin,
         onDismiss,
+        running = running,
+        draft = draft,
         initialQuery = query,
         onChoose = onChoose,
     )

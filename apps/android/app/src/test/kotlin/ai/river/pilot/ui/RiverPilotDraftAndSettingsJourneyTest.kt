@@ -31,7 +31,6 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -504,7 +503,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
             listOf(key.thread, "claude-opus-5", "medium"),
             listOf("id", "model", "effort").map { text(chosen, it) },
         )
-        waitFor("model-sheet", present = false)
+        waitFor("model-menu", present = false)
         settled { model.store.host(key.host)?.thread(key.thread)?.model == "claude-opus-5" }
 
         compose.onNodeWithContentDescription("Thread options").performClick()
@@ -567,7 +566,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         host.publishOffline()
         settled { model.store.host(key.host)?.online == false }
         compose.onNodeWithTag("model-effort-value").assertTextEquals("Low")
-        compose.onNode(isPopup()).performTouchInput { click(Offset(2f, 2f)) }
+        compose.onNodeWithTag("model-close").performClick()
         waitFor("model-change-error")
         compose
             .onNodeWithTag("model-change-error")
@@ -590,7 +589,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("composer-model").performClick()
         waitFor("model-gpt-6-astra")
         assertEquals(1, host.modelsReads)
-        compose.onNodeWithTag("model-busy-note").assertIsDisplayed()
+        compose.onNodeWithText("Applies from the next turn").assertExists()
 
         // Choosing closes the menu at once and shows the choice in the pill.
         compose.onNodeWithTag("model-claude-opus-5").performClick()

@@ -5488,5 +5488,40 @@ async fn a_forks_whole_rows_spans_and_item_reads_reach_the_items_it_inherits() -
 
     let found = store.transcript_item(&b.id, "pre-tool")?;
     assert_eq!(found["items"][0]["seq"], work["seq"]);
+    assert_eq!(found["items"][0]["tool"]["output"], json!("done"));
+
+    // Lean `transcript_range` and `transcript_item` strip inherited tool output identically
+    // to lean `transcript_page`, while `tool_output` resolves it across the fork ancestor.
+    let lean_page = store.transcript_page_with_options(&b.id, None, false, true)?;
+    let page_call = lean_page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "pre-tool")
+        .context("lean page includes inherited tool call")?;
+    let lean_range = store.transcript_range_with_options(
+        &b.id,
+        work["seq"].as_i64().unwrap(),
+        work["through"].as_i64(),
+        true,
+    )?;
+    let range_call = lean_range["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "pre-tool")
+        .context("lean range includes inherited tool call")?;
+    assert_eq!(range_call, page_call);
+    assert!(range_call["tool"]["output"].is_null());
+    assert_eq!(range_call["tool"]["outputBytes"], json!("done".len()));
+    assert_eq!(range_call["threadId"], json!(b.id));
+    assert_eq!(range_call["originThreadId"], json!(a));
+
+    let lean_item = store.transcript_item_with_options(&b.id, "pre-tool", true)?;
+    assert_eq!(&lean_item["items"][0], page_call);
+    assert_eq!(
+        store.tool_output(&b.id, "pre-tool")?.as_deref(),
+        Some("done")
+    );
     Ok(())
 }

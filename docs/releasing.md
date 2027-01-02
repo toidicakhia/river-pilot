@@ -137,7 +137,7 @@ workflow builds nothing.
 | Name | Kind | Used by | What |
 | --- | --- | --- | --- |
 | `APPLE_TEAM_ID` | variable | river-pilot.yml, iOS workflows | The Apple Developer team ID. The macOS build also bakes it into `river-pilot-installer` (`RIVER_PILOT_APPLE_TEAM_ID`), which verifies installed bundles against it. |
-| `RIVER_PILOT_PRIVACY_URL`, `RIVER_PILOT_SUPPORT_URL` | variable | river-pilot-ios.yml | Optional. The `https://` pages the iPhone app's Settings links to as **Privacy policy** and **Support**; unset, it shows no link. App Review asks for a privacy policy inside the app. |
+| `RIVER_PILOT_PRIVACY_URL`, `RIVER_PILOT_SUPPORT_URL` | variable | river-pilot-ios.yml, river-pilot-android.yml | The `https://` pages the phone apps’ Settings links to as **Privacy policy** and **Support**. Required for signed Android APK and Play bundle workflows; set both in `mobile-release` or repository variables. Optional for iOS; unset, it shows no link. App Review asks for a privacy policy inside the app. |
 | `RIVER_PILOT_MIXPANEL_TOKEN` | variable | river-pilot.yml, river-pilot-ios.yml, river-pilot-android.yml | Optional public client token for one Mixpanel project. Unset, the apps send nothing. Configured iOS and signed, versioned Android releases report [mobile usage](privacy.md#mobile-usage-events) without a prompt. Desktop waits for the first-launch choice and has a switch in Privacy. Local desktop builds read the environment or `.env.local`. |
 | `APPLE_SIGNING_IDENTITY` | variable | river-pilot.yml | The Developer ID Application identity's full name, such as `Developer ID Application: <Organization> (<team ID>)`. |
 | `APPLE_CERTIFICATE_P12_BASE64` | secret in `release` | river-pilot.yml | The Developer ID Application certificate and key, as a base64 `.p12`. |
@@ -146,6 +146,8 @@ workflow builds nothing.
 | `APPLE_NOTARY_PASSWORD` | secret in `release` | river-pilot.yml | That Apple ID's app-specific password. |
 | `TAURI_SIGNING_PRIVATE_KEY` | secret in `release` | river-pilot.yml | The updater's minisign private key. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret in `release` | river-pilot.yml | Its password, if it has one. |
+| `WINDOWS_SIGNING` | repository variable | river-pilot.yml | `on` makes the release [sign its Windows files](#windows-signing). Unset or anything else, they ship without an Authenticode signature. |
+| `WINDOWS_AZURE_SIGN_PUBLISHER`, `WINDOWS_AZURE_SIGN_TENANT_ID`, `WINDOWS_AZURE_SIGN_CLIENT_ID`, `WINDOWS_AZURE_SIGN_ENDPOINT`, `WINDOWS_AZURE_SIGN_ACCOUNT`, `WINDOWS_AZURE_SIGN_PROFILE` | repository variables | river-pilot.yml | Where and as whom to sign. All are required while `WINDOWS_SIGNING` is `on`, and unused otherwise. |
 | `LINUX_PACKAGE_GPG_PRIVATE_KEY` | secret in `release` | river-pilot.yml | Optional base64-encoded ASCII-armored RSA-4096 OpenPGP private key used by nFPM to embed GPG signatures in `.rpm` packages. Unset, `.deb`/`.rpm` still ship minisign-signed, `SHA256SUMS`-verified, and SLSA-attested. |
 | `LINUX_PACKAGE_GPG_PASSPHRASE` | secret in `release` | river-pilot.yml | Optional passphrase for `LINUX_PACKAGE_GPG_PRIVATE_KEY`. Fails closed if set without `LINUX_PACKAGE_GPG_PRIVATE_KEY`. |
 | `IOS_APP_STORE_CONNECT_KEY_ID`, `IOS_APP_STORE_CONNECT_ISSUER_ID`, `IOS_APP_STORE_CONNECT_API_KEY` | secrets in `mobile-release` | iOS workflows | An App Store Connect API key. |
@@ -156,6 +158,60 @@ workflow builds nothing.
 | `IOS_TESTFLIGHT_GROUPS` | secret in `mobile-release` | river-pilot-ios.yml, river-pilot-ios-testflight-distribute.yml | The names of the TestFlight groups each upload joins, separated by commas. When one is external, the build also goes to Beta App Review, unless another build of its version is in review: then only the internal groups get it, and the distribute workflow sends it on once that review ends (`apps/ios/README.md`). Unset, an upload joins no group. Optional. |
 | `RIVER_PILOT_ANDROID_KEYSTORE_BASE64` | secret in `mobile-release` | river-pilot-android.yml | The Android release keystore, base64 (`apps/android/README.md`). |
 | `RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD`, `RIVER_PILOT_ANDROID_KEY_ALIAS`, `RIVER_PILOT_ANDROID_KEY_PASSWORD` | secrets in `mobile-release` | river-pilot-android.yml | Its password, key alias and key password. |
+
+### Windows signing
+
+With the repository variable `WINDOWS_SIGNING` set to `on`, a release signs its Windows
+files through [Azure Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/):
+
+1. `windows-desktop-release` compiles the programs, with no right to sign.
+2. `windows-sign` signs them, packages them (`scripts/package-windows-app.ps1`)
+   and signs both installers. It compiles nothing and runs no install scripts.
+3. `windows-signed-check` checks the publisher and timestamp of every program,
+   the installed ones and the uninstaller included
+   (`scripts/verify-windows-signatures.ps1`), then runs the smoke test.
+4. `macos-release` adds the updater signatures and `SHA256SUMS` over the signed
+   files. Installed builds check those alone, so an unsigned build updates to a
+   signed one.
+
+When a step fails, the run fails and the release goes out without Windows files:
+Windows desktops keep the build they have, and `releases/latest` stays at the last
+complete release. A missing `WINDOWS_AZURE_SIGN_*` variable fails the same way. To go
+back to unsigned files, set `WINDOWS_SIGNING` to `off`.
+
+While signing is on, `scripts/release.sh` neither publishes nor promotes unsigned Windows
+files, and stops the whole release instead, macOS and Linux included. Two cases reach it:
+
+- A draft left from before signing was on: delete it and run the release again.
+- A public build from before signing was on, in a rollback or a retry: set
+  `WINDOWS_SIGNING` to `off`, promote it, then set it to `on` again.
+
+A rollback to a build without Windows files moves the update channel first and then looks
+for an older release to offer as `releases/latest`. If that one is unsigned, the run fails
+there and `releases/latest` stays as it was. The same steps finish it.
+
+None of this binds a commit from before `windows-sign` existed: re-running its release, or
+tagging it, runs its own workflow and publishes unsigned files.
+
+`windows-sign` signs in with GitHub's OIDC token, so there is no secret to store. It runs
+in an environment of its own, `windows-signing`, because jobs in `release` run package
+install scripts. Set it up in this order:
+
+1. Create the environment with its limits, using the first commands under
+   [Repository secrets and variables](#repository-secrets-and-variables) with
+   `env=windows-signing`, and read it back.
+2. Only then let the Entra application trust the environment's subject
+   (`gh api repos/<owner>/<repo>/actions/oidc/customization/sub` shows its prefix).
+3. Set the `WINDOWS_AZURE_SIGN_*` variables, then `WINDOWS_SIGNING` to `on` while no
+   release runs.
+
+The order is the protection. Azure trusts any job that names the environment, and GitHub
+creates a missing one without limits, on any writer's branch. `windows-signing-environment`
+stops a release whose environment is missing or open, but not such a branch.
+
+The application must hold `Artifact Signing Certificate Profile Signer` on the one
+certificate profile. `WINDOWS_AZURE_SIGN_PUBLISHER` is the certificate's common name,
+exactly as Windows shows it. Dispatch **Validate only** after a change: it signs and checks without publishing.
 
 ### The match repository's GitHub App
 
@@ -310,12 +366,13 @@ before, including a `.env.local` beside an existing `.env`, run
   producing `River-Pilot-windows-x86_64-setup.exe` (NSIS),
   `River-Pilot-windows-x86_64.msi` (WiX), `River-Pilot-windows-x86_64.zip`
   (portable), and `River-Pilot-windows-x86_64.tar.gz` (updater archive under
-  `"windows-x86_64"` in `latest.json`). All four are signed with
+  `"windows-x86_64"` in `latest.json`). Both installers take their pictures from
+  `scripts/windows-installer`, where `render.sh` redraws them on a Mac; the
+  `.exe` also takes the words of its first and last pages, from `hooks.nsh`.
+  All four files are signed with
   `TAURI_SIGNING_PRIVATE_KEY`, listed in `SHA256SUMS`, and SLSA-attested by
-  `macos-release`. Optional Windows Authenticode signing (`scripts/sign-windows-artifacts.ps1`
-  via Azure Artifact Signing) stays inert in CI until Entra OIDC is provisioned
-  for a dedicated post-build signing job; until then, Windows artifacts ship
-  Authenticode-unsigned without blocking the release.
+  `macos-release`. They carry no Authenticode signature until
+  [Windows signing](#windows-signing) is on.
 - **Validate only** signs and notarizes without touching releases.
 - A dispatch does only what it was asked, whatever ref it runs on: **Build
   only** and **Validate only** never publish, even on a `release-*` tag.

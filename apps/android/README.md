@@ -161,14 +161,17 @@ computers. Stop is available during a running turn on a connected computer.
   the picture whole. A picture on the web is a link, and an SVG shows by its
   name. A retired thread the computer lists by its title alone has no working
   folder here, so a picture named by a relative path shows as its description.
-- **Model.** The thread's menu has **Model…**, on a computer that advertises
-  `modelSettings`: the model, its reasoning effort and its context window, as
-  the desktop's picker offers them. Apply sends all three. A retired thread the
+- **Model.** The model's name by the message box, and **Model…** in the thread's
+  menu, open one sheet on a computer that advertises `modelSettings`. It lists the
+  pinned models, then the recent ones, or **Suggested** when the default and the
+  newest fill the list. Under them are the current model's effort and context
+  window, sent as one change when the sheet closes. **More models** has every
+  model by provider, a search, and the stars that pin. A retired thread the
   computer lists by its title alone has no **Model…**: its settings are not
   known here.
 - **Force stop asks how much to end.** **Force stop…** in the thread's menu
   ends the agent's session, or that and every process its tools left running.
-- **Cancel one tool call.** The details of a "Working" row offer **Cancel this
+- **Cancel one tool call.** The steps of a running line offer **Cancel this
   call** on a call that has not ended. The turn goes on.
 - **Resume and Dismiss.** A thread that lost its connection mid-turn offers
   **Resume**, which starts the recovery turn the desktop's Resume starts. A
@@ -434,13 +437,16 @@ create the Play app.
 Before submitting, complete the Play listing and declarations using Android
 screenshots and the actual build's analytics configuration.
 
-Reviewers can choose **Try a sample** on the welcome screen, or open
-`river-pilot://pair?demo`. No account, credentials, computer, or network connection
-is needed. The sample uses the regular Android screens with invented threads,
+Open `river-pilot://pair?demo` to enter the synthetic sample. The welcome screen
+offers computer pairing; sample entry is available to anyone with the demo link.
+No account, credentials, computer, or network connection is needed. The sample
+uses the regular Android screens with invented threads,
 questions, approvals, plans, briefs and pull requests. Messages, approvals,
 builds and merges only change the in-memory sample computer; they run no real
-commands. The sample never reports analytics, checks for APK updates, sends
-notifications or opens external links.
+commands. The sample never reports analytics, checks for APK updates or sends
+notifications. Links in sample content cannot open external pages. Configured
+Privacy policy and Support controls on the welcome screen and in Settings →
+About open the publisher's pages only when tapped, including in sample mode.
 
 The **Sample data** bar offers **Reset**, **Exit**, and **Connect**. Reset starts
 fresh; Exit returns to the user's existing computers; Connect opens the normal
@@ -448,10 +454,13 @@ pairing flow. Sample preferences stay in memory and drafts/caches use a separate
 disposable directory. Leaving removes that directory, and it is never restored
 into a new sample. A real pairing link exits the sample and opens the usual
 confirmation. The sample's link is also accepted by the pairing screen's link
-field.
+field and QR scanner.
 
-For Google Play app access instructions, direct reviewers to **Try a sample**,
-then the Threads, Docs and Pull Requests tabs. They can answer the question in
+For Google Play app access instructions, reviewers can open the demo link, or
+choose **Connect your computer** → **I see the code** → **Paste a link instead**,
+enter `river-pilot://pair?demo`, and tap **Connect**. If camera access is unavailable,
+the link field is shown directly. Then use the Threads, Docs and Pull Requests
+tabs. Reviewers can answer the question in
 **Captain: Rapids**, approve or deny the request in **Uploads that time out**,
 send a message and create a thread. There is no login or expiring access code.
 
@@ -478,6 +487,48 @@ Leave `release` and `play_bundle` false. Download the one-day
 ownership flow. It uses the existing key and does not build or publish the app.
 An existing release APK, or an APK signed with a new or debug key, does not prove
 ownership of this challenge. Keep the snippet and keys out of source control.
+
+To enroll the existing signing identity in Play App Signing, use the dedicated
+export mode on reviewed public `main`:
+
+```sh
+gh workflow run river-pilot-android.yml --repo riverai-org/river-pilot --ref main \
+  -f export_play_signing_key=true
+```
+
+Leave all other dispatch inputs empty or false. This job uses the existing
+`mobile-release` secrets and Google's PEPK tool to produce only
+`river-pilot-google-play-encrypted-signing-key`, retained for one day. Download
+the artifact and upload its contained `google-play-encrypted-signing-key.zip`
+in this app's Play App Signing import flow. A browser download wraps that file
+in an outer artifact ZIP, which must be extracted first. The inner archive
+contains the Google-encrypted private key and its public certificate;
+the keystore and its passwords are never workflow artifacts. The job does not
+build or publish an app, rotate a key, or change existing signing secrets.
+
+The recipient public key and its SHA-256, the PEPK download SHA-256, and the
+existing signing certificate SHA-256 are pinned beside
+`scripts/android-play-signing-key-export.py`. They must be taken from the app's
+authenticated Play Console import instructions and reviewed before use. The
+workflow accepts no recipient override. A changed recipient, tool or signing
+certificate fails before an export artifact is produced. Passwords reach the
+official PEPK implementation inside its JVM rather than through process
+arguments; temporary keystore files and tool output remain private to the job.
+
+The committed RSA-3072 recipient was downloaded on 2027-01-01 from the
+authenticated Play Console **App signing → Provide a copy of your app signing
+key → Download encryption public key** flow. The PEM retains the original LF
+line endings and public-key bytes. The original download's
+SHA-256 was
+`68171b09ba73ba1ccb6594ccc73ee09884a9a78b6afe0263b97d86c045602421`;
+the DER public-key SHA-256 is
+`519905aca81d075ed068f202f64b68323c73645d187ebc1b63914d7184fc8c71`.
+The policy pins the committed PEM bytes. Any replacement must be retrieved
+from this authenticated flow and reviewed together with its updated pin.
+
+After Google accepts the import, compare the app-signing certificate shown in
+Play Console with the published APK's certificate before rolling out a release.
+Retain the existing protected CI key for uploads and non-Play distribution.
 
 ### Usage reporting
 
@@ -647,11 +698,14 @@ certificate are refused.
   `notify_user` message that answers what the user typed while the thread
   worked (the host's `answers` field) is a card labelled Answer; when other
   messages lie between the two it quotes the question, and the question shows
-  "Answered". A tap on either shows the other. A run of work shows its duration and what
-  its tools did, such as how many files it read or commands it ran. A compact
-  run supplied by the computer shows its step count. While the turn runs, the row
-  shows the current action and elapsed time. Tap a tool to read each named
-  argument and its output.
+  "Answered". A tap on either shows the other. A run of work is one line that says
+  what it did, with its time and any failed commands, in the desktop's words. A
+  compact run supplied by the computer has its steps read before it is scrolled
+  to, up to 20 rows away. A thread that opens waits up to a second for the words
+  of its first screen; after that, a line not read yet shows its step count and
+  changes to the words. While the turn runs, the line
+  names the current step with a clock. A run of one step opens straight to what
+  it did. Tap a tool to read each named argument and its output.
 - **Links in replies follow the desktop.** Bare web addresses, pull request
   references (`#N` in the thread's workspace repository, which the snapshot's
   `repoUrls` and the `river-pilot-repo-urls` event carry, `name #N` and

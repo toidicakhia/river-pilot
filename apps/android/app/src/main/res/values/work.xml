@@ -12,6 +12,7 @@
         <item quantity="other">Loading %1$d steps…</item>
     </plurals>
     <string name="work_steps_failed">Couldn’t load these steps.</string>
+    <string name="work_thought_failed">Couldn’t load the rest of this thought.</string>
     <string name="work_retry">Try again</string>
     <string name="work_show_all">Show all</string>
     <string name="work_show_output">Show output</string>

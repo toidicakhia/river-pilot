@@ -39,9 +39,13 @@ mod systemd;
 pub use bundle::executable_by_ps;
 pub use bundle::{
     PACKAGE_MANAGER_KEY, build as bundle_build, build_timestamp as bundle_build_timestamp,
-    bundle_of, info_string, package_manager,
+    bundle_of, info_string, package_manager, release_build as bundle_release_build,
 };
 pub use cli::{main, main_with};
+pub use daemon_release::{
+    REMOTE_LINUX_PLATFORMS, daemon_archive_asset, download_daemon_archive,
+    extract_verified_daemon_binary,
+};
 pub use decide::{Decision, Facts, decide};
 pub use flavor::{DaemonMirror, InstallerFlavor, MirrorRelease, RemoteDaemonFallback};
 pub use install::{Event, cancel_go_back, recover, retire_replaced_here};

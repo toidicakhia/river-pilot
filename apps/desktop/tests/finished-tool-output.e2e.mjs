@@ -69,7 +69,9 @@ describe('A finished tool call read back from history', () => {
         { timeout: 30_000, timeoutMsg: `the turn on ${input.title} never finished` },
       );
     }
-    // A reloaded window reads its transcripts from pages that leave out a finished call's output.
+    // Reload with the local thread selected so it is not startup-prefetched via
+    // transcript_page and opens its collapsed work span via transcript_range.
+    await select(local);
     await browser.refresh();
     for (const id of [local, remote]) {
       const call = (await readTranscript(invoke, id)).find(
@@ -80,6 +82,21 @@ describe('A finished tool call read back from history', () => {
       const header = page.items.find((item) => item.id === call.id);
       assert.equal(header.tool.output, undefined, 'the window’s page carries the output');
       assert.equal(header.tool.outputBytes, Buffer.byteLength(call.tool.output));
+      if (id === local) {
+        for (const args of [
+          { threadId: id, from: call.seq, through: call.seq },
+          { threadId: id, item: call.id },
+        ]) {
+          const leanRange = await invoke('transcript_range', args);
+          const leanItem = leanRange.items.find((item) => item.id === call.id);
+          assert.equal(leanItem.tool.output, undefined, 'the window’s range carries the output');
+          assert.equal(leanItem.tool.outputBytes, Buffer.byteLength(call.tool.output));
+          const fullRange = await invoke('transcript_range', { ...args, lean: false });
+          const fullItem = fullRange.items.find((item) => item.id === call.id);
+          assert.equal(fullItem.tool.output, call.tool.output);
+          assert.equal(fullItem.tool.outputBytes, undefined);
+        }
+      }
 
       await select(id);
       const line = $(`.tool-line[data-call-id="${call.id}"]`);

@@ -264,14 +264,18 @@ impl Steps {
 
     /// What the current step is doing or waiting on right now.
     pub fn detail(&self, text: &str) {
-        let mut state = self.inner.state.lock();
-        state.detail = text.to_owned();
-        if let Some(bar) = &state.bar {
-            bar.set_message(format!("{} · {text}", state.label));
-        }
-        if let Some(view) = state.current() {
-            view.detail = text.to_owned();
-            self.inner.show(&state);
+        self.inner.detail(text);
+    }
+
+    /// A `'static` callback for reporting blocking progress (such as an
+    /// on-demand daemon download running in `spawn_blocking`) without owning
+    /// a strong reference to `Steps`.
+    pub fn detail_reporter(&self) -> impl Fn(&str) + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.inner);
+        move |text| {
+            if let Some(inner) = weak.upgrade() {
+                inner.detail(text);
+            }
         }
     }
 
@@ -477,6 +481,18 @@ impl Drop for Steps {
 }
 
 impl Inner {
+    fn detail(&self, text: &str) {
+        let mut state = self.state.lock();
+        state.detail = text.to_owned();
+        if let Some(bar) = &state.bar {
+            bar.set_message(format!("{} · {text}", state.label));
+        }
+        if let Some(view) = state.current() {
+            view.detail = text.to_owned();
+            self.show(&state);
+        }
+    }
+
     /// The time now, on the test's clock when there is one.
     fn now(&self) -> Instant {
         self.clock

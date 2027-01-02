@@ -334,7 +334,7 @@ internal fun ChatScene(id: String) {
                 notifications = { ThreadNotificationOptions(chat.alert, true) { chat.alert = it } },
                 onRename = { chat.overlay = Overlay.Rename },
                 onSettings = { open("settings") },
-                onChooseModel = { chat.overlay = Overlay.Models },
+                onChooseModel = { chat.overlay = Overlay.ModelMenu },
                 initialMenu =
                     when (id) {
                         "chat-menu",
@@ -523,6 +523,7 @@ private fun ColumnScope.ChatTranscript(
                         WorkGroup(
                             entry.id,
                             activity,
+                            activity.line,
                             entry.running && chat.thread.isRunning,
                             expanded,
                             toggle,
@@ -537,12 +538,12 @@ private fun ColumnScope.ChatTranscript(
                                 members.size,
                                 details,
                                 retry = {},
-                                tool = { step, initial ->
+                                tool = { step, lone ->
                                     ToolDetailContent(
                                         sample.key,
                                         step,
                                         expansion,
-                                        initiallyExpanded = initial,
+                                        lone = lone,
                                         cancel = { SampleCancelCall(chat, step) },
                                         readMore = { _, _, _ -> },
                                     )
@@ -718,18 +719,6 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
         canChooseModel = chat.online,
         onChooseModel = { chat.overlay = Overlay.ModelMenu },
         modelPickerOpen = chat.overlay == Overlay.ModelMenu || chat.overlay == Overlay.Models,
-        modelMenu = { pill ->
-            SampleModelMenu(
-                expanded = chat.overlay == Overlay.ModelMenu,
-                onDismiss = { chat.overlay = null },
-                settings = thread.modelSettings,
-                pinned = chat.pinnedModels,
-                onAll = { chat.overlay = Overlay.Models },
-                onChoose = chat::choose,
-                running = thread.isRunning,
-                button = pill,
-            )
-        },
         dictation = voice,
         onQueueAfterTurn = if (thread.isRunning) ({ send(true) }) else null,
         sendOptionsOpen = chat.id == "send-options",
@@ -751,13 +740,20 @@ private fun ChatOverlay(chat: SampleChat, computer: String) {
     val open = LocalOpenScene.current
     val dismiss = { chat.overlay = null }
     when (chat.overlay) {
+        Overlay.ModelMenu,
         Overlay.Models ->
             SampleModelSheet(
                 chat.thread.modelSettings,
                 chat.pinnedModels,
                 { chat.pinnedModels = PinnedModels.toggle(chat.pinnedModels, it) },
                 dismiss,
-                query = if (chat.id == "model-none") "cobalt" else "",
+                query =
+                    when {
+                        chat.overlay == Overlay.ModelMenu -> null
+                        chat.id == "model-none" -> "cobalt"
+                        else -> ""
+                    },
+                running = chat.thread.isRunning,
                 onChoose = chat::choose,
             )
         Overlay.FilePreview ->
@@ -785,7 +781,6 @@ private fun ChatOverlay(chat: SampleChat, computer: String) {
                 dismiss,
                 onSettings = { open("settings-offline") },
             )
-        Overlay.ModelMenu,
         null -> Unit
     }
 }

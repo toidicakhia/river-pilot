@@ -67,6 +67,19 @@ precedence = "override"
 SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
 SPDX-License-Identifier = "Apache-2.0 AND LicenseRef-Provider-Mark"
 
+# The Windows installers' pictures and what they are drawn from: River Pilot's own.
+# The headline is set in Instrument Sans (SIL Open Font License 1.1, which does
+# not cover what is set in the font), and no font file is here.
+[[annotations]]
+path = [
+    "scripts/windows-installer/*.bmp",
+    "scripts/windows-installer/msi-dialog.png",
+    "scripts/windows-installer/rapids.webp",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
 # The publisher's monogram behind the phone apps' welcome and pairing pages, as
 # the hosted sign-in preset draws it: the publisher's trademark, under no
 # license (LicenseRef-Provider-Mark).
@@ -90,19 +103,38 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
 SPDX-License-Identifier = "Apache-2.0"
 
-# Two of the Android app's icons are Lucide's (https://lucide.dev), as
+# Some of the Android app's icons are Lucide's (https://lucide.dev), as
 # icons-lucide-android 2.2.1 draws them: `square-pen` (New message) and
-# `messages-square` (Threads), each saying so in its first line. Lucide's
-# license ships with the app as assets/licenses/lucide.txt, as NOTICE says.
+# `messages-square` (Threads), each saying so in its first line. The icons of a
+# thread's work, ic_step_*.xml, and of the model sheet, ic_model_*.xml, are its
+# 1.97.0 originals, named the same way. Lucide's license ships with the app as assets/licenses/lucide.txt, as NOTICE says.
 [[annotations]]
 path = [
+    "apps/android/app/src/main/res/drawable/ic_model_*.xml",
     "apps/android/app/src/main/res/drawable/ic_new_message.xml",
+    "apps/android/app/src/main/res/drawable/ic_step_*.xml",
     "apps/android/app/src/main/res/drawable/ic_threads.xml",
     "apps/android/app/src/main/assets/licenses/lucide.txt",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "Copyright (c) 2026 Lucide Icons and Contributors"
 SPDX-License-Identifier = "ISC"
+
+# Lucide derived these from Feather (https://feathericons.com), as lucide.txt
+# lists: `check`, `chevron-right`, `clock` and `search`.
+[[annotations]]
+path = [
+    "apps/android/app/src/main/res/drawable/ic_model_check.xml",
+    "apps/android/app/src/main/res/drawable/ic_step_chevron.xml",
+    "apps/android/app/src/main/res/drawable/ic_step_reminder.xml",
+    "apps/android/app/src/main/res/drawable/ic_step_search.xml",
+]
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "Copyright (c) 2026 Lucide Icons and Contributors",
+    "Copyright (c) 2013-present Cole Bemis",
+]
+SPDX-License-Identifier = "ISC AND MIT"
 
 # River Pilot's own, except code ported from idb (https://github.com/facebook/idb),
 # marked as snippets in the file itself with its holder, Meta Platforms, Inc.

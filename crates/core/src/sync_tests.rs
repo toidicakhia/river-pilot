@@ -3349,6 +3349,7 @@ async fn a_full_turns_read_carries_each_shown_entry_whole_and_a_range_reads_one_
             from: work["seq"].as_i64(),
             through: work["through"].as_i64(),
             item: None,
+            lean: false,
         },
     )
     .await?;
@@ -3370,6 +3371,7 @@ async fn a_full_turns_read_carries_each_shown_entry_whole_and_a_range_reads_one_
             from: None,
             through: None,
             item: Some("call-3".into()),
+            lean: false,
         },
     )
     .await?;

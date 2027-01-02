@@ -7,19 +7,36 @@ import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.UpdateState
 import ai.river.pilot.kit.base64Url
 import ai.river.pilot.kit.sample.SampleComputer
+import ai.river.pilot.ui.AppLinks
+import ai.river.pilot.ui.LocalPairingCameraTestOverride
+import ai.river.pilot.ui.PairingCameraState
+import ai.river.pilot.ui.PairingCameraTestOverride
+import ai.river.pilot.ui.PublisherPage
 import ai.river.pilot.ui.RiverPilotTheme
 import ai.river.pilot.ui.RootScreen
+import ai.river.pilot.ui.SettingsSection
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.ComponentActivity
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -77,6 +94,7 @@ class SampleModeTest {
             AppModel(
                 app,
                 network = {},
+                routes = { error("Sample entry attempted a real connection") },
                 parseLink = {
                     parsed.add(it)
                     realLink
@@ -102,13 +120,109 @@ class SampleModeTest {
             condition()
         }
 
-    @Test
-    fun welcomeEntersTheActualScreensAndResetAndConnectReturnToFreshModels() {
+    private fun showRoot(camera: PairingCameraTestOverride) {
         compose.setContent {
-            val shown = app.model
-            RiverPilotTheme { key(shown) { RootScreen(shown, app.sampleMode) } }
+            CompositionLocalProvider(LocalPairingCameraTestOverride provides camera) {
+                val shown = app.model
+                RiverPilotTheme { key(shown) { RootScreen(shown, app.sampleMode) } }
+            }
         }
-        compose.onNodeWithTag("sample-try").assertIsDisplayed().performClick()
+    }
+
+    @Test
+    fun sampleContentLinksStayBlockedWhileExplicitPublisherControlsWork() {
+        val opened = mutableListOf<String>()
+        val handler =
+            object : UriHandler {
+                override fun openUri(uri: String) {
+                    opened.add(uri)
+                }
+            }
+        val sample = mutableStateOf(true)
+        val publisher = "https://publisher.example/privacy"
+        val content = "https://content.example/arbitrary"
+        compose.setContent {
+            CompositionLocalProvider(LocalUriHandler provides handler) {
+                AppLinks(sample.value) {
+                    val contentHandler = LocalUriHandler.current
+                    RiverPilotTheme {
+                        SettingsSection {
+                            PublisherPage("Privacy", publisher, "privacy-policy")
+                            TextButton(onClick = { contentHandler.openUri(content) }) {
+                                Text("Content link")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(opened.isEmpty())
+        compose.onNodeWithText("Content link").performClick()
+        assertTrue(opened.isEmpty())
+        compose.onNodeWithTag("privacy-policy").performClick()
+        assertEquals(listOf(publisher), opened)
+        compose.runOnIdle { sample.value = false }
+        compose.onNodeWithText("Content link").performClick()
+        assertEquals(listOf(publisher, content), opened)
+    }
+
+    @Test
+    fun configuredPublisherPagesWorkBeforePairingAndInSampleSettings() {
+        val opened = mutableListOf<String>()
+        val handler =
+            object : UriHandler {
+                override fun openUri(uri: String) {
+                    opened.add(uri)
+                }
+            }
+        compose.setContent {
+            CompositionLocalProvider(LocalUriHandler provides handler) {
+                val shown = app.model
+                RiverPilotTheme { key(shown) { RootScreen(shown, app.sampleMode) } }
+            }
+        }
+        fun openConfiguredPages() {
+            for ((tag, url) in
+                listOf(
+                    "privacy-policy" to BuildConfig.PRIVACY_URL,
+                    "support" to BuildConfig.SUPPORT_URL,
+                )) {
+                val page = compose.onNodeWithTag(tag)
+                if (url.isEmpty()) page.assertDoesNotExist()
+                else {
+                    page.performScrollTo().assertIsDisplayed().performClick()
+                    assertEquals(url, opened.last())
+                }
+            }
+        }
+        assertTrue(opened.isEmpty())
+        openConfiguredPages()
+        compose.onNodeWithTag("sample-try").assertDoesNotExist()
+        compose.runOnIdle { app.sampleMode.offer(SampleMode.LINK) }
+        settled { app.model.store.host(SampleComputer.HOST_ID)?.hasCurrentSnapshot == true }
+        compose.onNodeWithTag("settings").performClick()
+        compose.onNodeWithTag("settings-about").performScrollTo().performClick()
+        val count = opened.size
+        openConfiguredPages()
+        assertEquals(count * 2, opened.size)
+        assertTrue(app.model.isSample)
+        assertTrue(parsed.isEmpty())
+    }
+
+    @Test
+    fun pastedDemoLinkEntersTheActualScreensAndResetExitAndConnectPreserveTheRealModel() {
+        showRoot(PairingCameraTestOverride(PairingCameraState.Ready))
+        compose.onNodeWithTag("sample-try").assertDoesNotExist()
+        compose.onNodeWithTag("pairing-start").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("pairing-next").performClick()
+        compose.onNodeWithTag("pairing-use-link").performClick()
+        val clipboard = app.getSystemService(ClipboardManager::class.java)!!
+        compose.runOnIdle {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Demo", SampleMode.LINK))
+        }
+        compose.onNodeWithTag("pairing-paste").performClick()
+        compose.onNodeWithTag("pairing-link").assertTextContains(SampleMode.LINK)
+        compose.onNodeWithTag("pairing-connect").performClick()
         settled {
             app.sampleMode.model?.store?.host(SampleComputer.HOST_ID)?.hasCurrentSnapshot == true
         }
@@ -122,6 +236,16 @@ class SampleModeTest {
                 app.model.store.host(SampleComputer.HOST_ID)?.hasCurrentSnapshot == true
         }
         assertTrue(app.model.isSample)
+        compose.onNodeWithTag("sample-exit").performClick()
+        compose.runOnIdle {
+            assertNull(app.sampleMode.model)
+            assertSame(real, app.model)
+            assertTrue(real.pairings.isEmpty())
+        }
+        compose.onNodeWithTag("pairing-start").assertIsDisplayed()
+        compose.onNodeWithTag("sample-try").assertDoesNotExist()
+        compose.runOnIdle { app.sampleMode.offer(SampleMode.LINK) }
+        settled { app.model.store.host(SampleComputer.HOST_ID)?.hasCurrentSnapshot == true }
         compose.onNodeWithTag("sample-connect").performClick()
         compose.runOnIdle {
             assertNull(app.sampleMode.model)
@@ -130,6 +254,39 @@ class SampleModeTest {
             assertTrue(parsed.isEmpty())
         }
         compose.onNodeWithTag("pairing-screen").assertIsDisplayed()
+    }
+
+    @Test
+    fun demoLinkEntryWorksWhenCameraAccessIsRefused() {
+        showRoot(PairingCameraTestOverride(PairingCameraState.Refused))
+        compose.onNodeWithTag("pairing-start").performClick()
+        compose.onNodeWithTag("pairing-next").performClick()
+        compose.onNodeWithTag("pairing-link").performTextInput(SampleMode.LINK)
+        compose.onNodeWithTag("pairing-connect").performClick()
+        settled { app.model.store.host(SampleComputer.HOST_ID)?.hasCurrentSnapshot == true }
+        compose.onNodeWithText("Sample data").assertIsDisplayed()
+        assertTrue(app.model.isSample)
+        assertTrue(parsed.isEmpty())
+        assertTrue(real.pairings.isEmpty())
+    }
+
+    @Test
+    fun scannedDemoLinkEntersSampleWithoutPairingARealComputer() {
+        var scan: ((String) -> Unit)? = null
+        showRoot(
+            PairingCameraTestOverride(
+                PairingCameraState.Ready,
+                scannerContent = { _, onCode -> scan = onCode },
+            )
+        )
+        compose.onNodeWithTag("pairing-start").performClick()
+        compose.onNodeWithTag("pairing-next").performClick()
+        compose.runOnIdle { requireNotNull(scan)(SampleMode.LINK) }
+        settled { app.model.store.host(SampleComputer.HOST_ID)?.hasCurrentSnapshot == true }
+        compose.onNodeWithText("Sample data").assertIsDisplayed()
+        assertTrue(app.model.isSample)
+        assertTrue(parsed.isEmpty())
+        assertTrue(real.pairings.isEmpty())
     }
 
     @Test

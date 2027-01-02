@@ -1188,6 +1188,48 @@ fn lean_transcript_page_omits_completed_tool_output_and_keeps_default_full() -> 
         store.transcript_page_with_options(&id, None, false, true)?["latestReplyId"],
         "reply-new"
     );
+
+    // `transcript_range` and `transcript_item` share the exact same lean projection as
+    // `transcript_page`, keeping `lean = false` full by default for backwards compatibility.
+    let full_range = store.transcript_range(&id, 0, None)?;
+    let full_range_items = full_range["items"].as_array().unwrap();
+    let full_range_bash = full_range_items
+        .iter()
+        .find(|i| i["id"] == "bash-done")
+        .unwrap();
+    assert_eq!(full_range_bash["tool"]["output"], big_output);
+    assert!(full_range_bash["tool"]["outputBytes"].is_null());
+
+    let lean_range = store.transcript_range_with_options(&id, 0, None, true)?;
+    let lean_range_items = lean_range["items"].as_array().unwrap();
+    let lean_page = store.transcript_page_with_options(&id, None, false, true)?;
+    let lean_page_items = lean_page["items"].as_array().unwrap();
+    for item_id in [
+        "bash-done",
+        "bash-empty",
+        "bash-running",
+        "plan-call",
+        "brief-call",
+        "pr-status-no-url-arg",
+    ] {
+        let from_page = lean_page_items.iter().find(|i| i["id"] == item_id).unwrap();
+        let from_range = lean_range_items
+            .iter()
+            .find(|i| i["id"] == item_id)
+            .unwrap();
+        assert_eq!(
+            from_range, from_page,
+            "lean transcript_range must match lean transcript_page for {item_id}"
+        );
+        let from_item = store.transcript_item_with_options(&id, item_id, true)?;
+        assert_eq!(
+            &from_item["items"][0], from_page,
+            "lean transcript_item must match lean transcript_page for {item_id}"
+        );
+    }
+    let full_item = store.transcript_item(&id, "bash-done")?;
+    assert_eq!(full_item["items"][0]["tool"]["output"], big_output);
+    assert!(full_item["items"][0]["tool"]["outputBytes"].is_null());
     Ok(())
 }
 

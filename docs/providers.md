@@ -171,7 +171,10 @@ At first run, the **Connect a provider** step offers a **Sign in to …** button
 for each sign-in preset marked `firstRun`, then your own providers under a
 line that says **More**, and chooses neither for you. A sign-in that comes with
 a launch offer shows as a card that lists each model the offer gives at no
-cost. Your own providers are:
+cost. A preset can also hold a promotion its service switches on later
+(`[[offer.live]]`): while the service's answer offers every model the
+promotion names, setup leads with those models, each on a card under its own
+brand, and goes back to the standing offer when it does not. Your own providers are:
 
 - what River Pilot found on this computer, as in **Add provider**;
 - a button each for **ChatGPT**, **Claude** (the Anthropic preset) and
@@ -324,7 +327,10 @@ made takes its own `efforts` for every model.
 The composer names the thread's model and reasoning effort; the context
 window follows only when you chose one other than the model's default.
 Click it for a short list: the five models you used last, the thread's own
-first and checked, or the latest models while you have used none. Clicking
+first and checked, or the latest models while you have used none. While a
+sign-in's offer runs, the models it is for stay above them under **Free**,
+with four of the rest under **Recent**; the offer's chip on the composer opens this
+list. A model its service badges **Free** stands under **Free** too. Clicking
 one switches the thread at once, and dragging the slider under them sets
 the effort. The list stays open so you can set both, and closes on Escape
 or a click outside it. **All** opens the full model picker (`⌘/`), where
@@ -627,6 +633,60 @@ widget completely. Only this computer's user may call `provider_limits`.
 An agent reads a summary [of its own](#what-agents-can-see-of-your-accounts).
 A [directly paired phone](phones.md#usage-on-android) can request a smaller,
 read-only summary through `account_limits` without account identifiers.
+
+## Invites a provider gives
+
+A preset that signs in through `[oauth]` may name where its service keeps
+each account's invite, as `[referral] url = "https://…"`. For each signed-in
+account of such a preset, the host reads that URL (`GET`) with the account's
+session as a Bearer token. The service decides whether the account has an
+invite, what an invite gives, and how many friends count. River Pilot words
+the invite from that answer and hard-codes none of its numbers:
+
+| Field | Meaning |
+| --- | --- |
+| `enabled` | Whether the account has an invite now. `false` shows nothing, whatever else is sent. |
+| `url`, `code` | The https link to share, and the code in it. |
+| `joined`, `pending`, `cap` | Friends whose invite counted, friends who signed up and have not used the app enough yet, and how many friends' bonuses stack. |
+| `reward` | `percent` and `days`: the extra usage one invite gives, as a percentage, and for how long. |
+| `inviter_rewarded` | Whether this account gets the reward too. When `false`, River Pilot says only what the friend gets. |
+| `bonus` | `percent` and RFC 3339 `expires_at` of the extra usage the account holds now, or `null`. |
+| `can_claim` | Whether the account may still enter a friend's code. |
+
+Usage is a percentage throughout, as in [usage limits](#usage-limits-a-provider-reports):
+never tokens or an amount of money.
+
+The invite appears in four places, for every signed-in account that has one:
+
+- **The composer.** A chip beside the model opens the invite: what sharing
+  the link gives, the link with **Copy link**, how many friends joined, and
+  the bonus held now. An [offer's chip](#choosing-a-model-in-the-composer)
+  takes its place while one shows. **Hide from composer** removes the chip
+  from this window and the ones opened after it; it comes back while one of
+  the account's usage limits is reached. A thread on a linked host shows
+  none, since that host's sign-ins are its own.
+- **A reached limit.** The card on a turn the service refused with
+  `429 quota_exhausted` offers **Copy invite link**, for an account that
+  gets the reward itself.
+- **The status bar's usage limits.** Under the meters: the bonus and the days
+  it has left, or what an invite gives, with **Copy invite link**.
+- **Settings → Providers**, on the provider's page: the same as the
+  composer's, without the way to hide it.
+
+**Have an invite code?** shows while `can_claim` is true, for someone who
+installed River Pilot without following a friend's link. It sends the code to
+`claim` under the same URL (`POST {"code": "…"}`). The service answers with
+the invite as it stands, or refuses with `invalid_code`, `not_eligible`,
+`already_referred` or `self_referral`, and the form says which.
+
+Nothing shows for a signed-out account, a service that answers
+`enabled: false`, one without the route (`404`), or an answer that does not
+read as an invite. While the service cannot be reached, the invite already
+shown for the same sign-in stays. A window shows an invite only from a daemon
+that names the `provider_referral` capability, so a window on an older
+daemon, or an older window, shows none. Only this computer's user may call
+`provider_referral` and `provider_referral_claim`. What an invite shares is
+in [Privacy](privacy.md#invites).
 
 ## What agents can see of your accounts
 

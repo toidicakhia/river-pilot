@@ -19,15 +19,16 @@ class TurnReadingTest {
         assertEquals("0ms", time(start))
         assertEquals("420ms", time("2026-01-15T12:00:00.420Z"))
         assertEquals("3.2s", time("2026-01-15T12:00:03.180Z"))
-        assertEquals("2m 5s", time("2026-01-15T12:02:05Z"))
+        assertEquals("52s", time("2026-01-15T12:00:52Z"))
+        assertEquals("2m 05s", time("2026-01-15T12:02:05Z"))
     }
 
     @Test
     fun liveWorkKeepsTickingAfterTheFirstMinute() {
         val activity = TurnReading.WorkActivity(listOf(item("trace", ItemKind.Reasoning).copy(at = "1970-01-01T00:00:00Z")))
-        assertEquals("1s so far", activity.summaryLabel(true, 0).substringBefore(" ·"))
-        assertEquals("13m 02s so far", activity.summaryLabel(true, 782000).substringBefore(" ·"))
-        assertEquals("1h 01m 03s so far", activity.summaryLabel(true, 3663000).substringBefore(" ·"))
+        assertEquals("1s", activity.time(true, 0))
+        assertEquals("13m 02s", activity.time(true, 782000))
+        assertEquals("1h 01m 03s", activity.time(true, 3663000))
     }
 
     private fun prompt(id: String) = item(id, ItemKind.User)
@@ -136,22 +137,24 @@ class TurnReadingTest {
     }
 
     @Test
-    fun aFinishedRunSaysHowLongItTookAndWhatItsCallsDid() {
+    fun aFinishedRunSaysHowLongItTook() {
         val run =
             listOf(
                 tool("t1", at = "2026-11-20T10:00:00Z", doneAt = "2026-11-20T10:00:30Z"),
                 tool("t2", at = "2026-11-20T10:01:00Z", doneAt = "2026-11-20T10:04:12Z"),
             )
-        assertEquals("Worked for 4m12s · ran 2 commands", TurnReading.WorkActivity(run).label(running = false, nowMillis = 0))
-        assertEquals("Worked · ran 1 command", TurnReading.WorkActivity(listOf(tool("t1"))).label(running = false, nowMillis = 0))
+        assertEquals("4m 12s", TurnReading.WorkActivity(run).time(running = false, nowMillis = 0))
+        assertNull(TurnReading.WorkActivity(listOf(tool("t1"))).time(running = false, nowMillis = 0))
         val quick = tool("quick", at = "2026-11-20T10:00:00Z", doneAt = "2026-11-20T10:00:00.400Z")
-        assertEquals("Worked for 1s · ran 1 command", TurnReading.WorkActivity(listOf(quick)).label(false, 0))
+        assertNull(TurnReading.WorkActivity(listOf(quick)).time(false, 0))
     }
 
     @Test
     fun aRunTheHostSummedUpCountsTheStepsTheHostCounted() {
         val summed = Turns.page(FoldedHost.turns(null, FoldedHost.row(FoldedHost.work("t1", 2, 13))), Fixtures.SHIP).items.single()
-        assertEquals("Worked · 12 steps", TurnReading.WorkActivity(listOf(summed)).label(running = false, nowMillis = 0))
+        val activity = TurnReading.WorkActivity(listOf(summed))
+        assertTrue(activity.folded)
+        assertEquals(WorkLine(WorkStep.Steps, "12 steps"), activity.line)
     }
 
     @Test
@@ -162,7 +165,7 @@ class TurnReadingTest {
                 tool("t1", at = "2026-11-20T10:00:00Z", doneAt = "2026-11-20T10:00:30Z"),
                 item("p1", ItemKind.Peer, from = "other").copy(at = "2026-11-20T10:02:00Z"),
             )
-        assertEquals("Worked for 2m · ran 1 command", TurnReading.WorkActivity(run).label(running = false, nowMillis = 0))
+        assertEquals("2m 00s", TurnReading.WorkActivity(run).time(running = false, nowMillis = 0))
     }
 
     @Test
@@ -181,9 +184,9 @@ class TurnReadingTest {
         val now = java.time.Instant.parse("2026-11-20T10:03:00Z").toEpochMilli()
         val activity = TurnReading.WorkActivity(run)
         assertEquals(2, activity.eventCount)
-        assertEquals("3m", activity.elapsed(now))
         assertEquals("ls", activity.current)
-        assertEquals("3m so far · ran 1 command · used 1 tool", activity.label(running = true, nowMillis = now))
+        assertEquals(WorkStep.Command, activity.currentStep)
+        assertEquals("3m 00s", activity.time(running = true, nowMillis = now))
     }
 
     @Test
@@ -194,7 +197,7 @@ class TurnReadingTest {
         val run = listOf(file, file.copy(id = "again"), tool("edit").copy(tool = edits), summed)
         val activity = TurnReading.WorkActivity(run)
         assertEquals(15, activity.eventCount)
-        assertEquals("Worked · read 1 file · edited 2 files · 12 steps", activity.label(false, 0))
+        assertEquals("Edited 2 files, read 1 file, and 12 more steps", activity.line.title)
         assertEquals("Edited 2 files", edits.title(active = false))
         assertEquals("Reading build.kt", file.tool!!.title(active = true))
         val encoded = ToolCall("search", kotlinx.serialization.json.JsonPrimitive("""{"query":"two roots"}"""))

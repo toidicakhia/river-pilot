@@ -19,6 +19,9 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -171,18 +174,23 @@ class ChatWorkTest : RiverPilotJourneyBase() {
         work.performClick()
         val preview = compose.onNodeWithTag("inline-reasoning-trace")
         accessibleTarget(preview)
-        compose.onNodeWithText(reasoning).assertDoesNotExist()
+        compose.onNodeWithText(reasoning.trim()).assertDoesNotExist()
         preview.performClick()
-        compose.onNodeWithText(reasoning).assertIsDisplayed()
+        compose.onNodeWithText(reasoning.trim()).assertIsDisplayed()
         preview.performClick()
-        compose.onNodeWithText(reasoning).assertDoesNotExist()
+        compose.onNodeWithText(reasoning.trim()).assertDoesNotExist()
         val failed = compose.onNodeWithTag("inline-tool-cmd-0")
-        failed.assertTextContains("Check loss").assertTextContains("exit 2")
+        failed.assertTextContains("Check loss").assertTextContains("Failed")
         accessibleTarget(failed)
         failed.performClick()
+        failed.assertTextContains("exit 2")
         compose.onNodeWithText("$ $command 0").assertIsDisplayed()
         failed.performClick()
-        compose.onNodeWithText("exit 0").assertIsDisplayed()
+        compose
+            .onNodeWithTag("inline-tool-cmd-1")
+            .performClick()
+            .assertTextContains("exit 0")
+            .performClick()
         accessibleTarget(work)
         assertEquals(
             "Open work details",
@@ -363,8 +371,8 @@ class ChatWorkTest : RiverPilotJourneyBase() {
         waitFor("work-remote")
         val group = compose.onNodeWithTag("work-remote")
         group.performClick()
-        compose.onNodeWithTag("cancel-tool-remote").assertDoesNotExist()
-        compose.onNodeWithTag("inline-tool-remote").performClick()
+        // The line names its only step, so it opens straight to what that step did.
+        compose.onNodeWithTag("inline-tool-remote").assertDoesNotExist()
         compose.onNodeWithText("sample()", substring = true).assertIsDisplayed()
         compose.onNodeWithTag("cancel-tool-remote").assertDoesNotExist()
         group.performSemanticsAction(SemanticsActions.OnLongClick)
@@ -446,7 +454,7 @@ class ChatWorkTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun openingManyEditsPreviewsOnlyOneAndOffersCollapseAtTheBottom() {
+    fun manyEditsStayClosedUntilAskedForAndOfferCollapseAtTheBottom() {
         connect()
         val key = open(host.runningThread)
         host.publishItem(key.thread, "prompt", "user", "Edit files", 100)
@@ -476,11 +484,13 @@ class ChatWorkTest : RiverPilotJourneyBase() {
         waitFor("assistant-done")
         val group = compose.onNodeWithTag("work-patch0")
         group.performClick()
+        compose.onAllNodesWithTag("work-expand").assertCountEquals(0)
+        compose.onNodeWithTag("inline-tool-patch11").performScrollTo().performClick()
         compose.onAllNodesWithTag("work-expand").assertCountEquals(1)
         compose.onNodeWithTag("work-expand").performScrollTo().performClick()
         compose.onNodeWithTag("work-full-diff").assertIsDisplayed()
         compose.onNodeWithContentDescription("Close code").performClick()
-        compose.onNodeWithTag("collapse-work-patch0").performScrollTo().performClick()
+        group.performScrollTo().performClick()
         compose.onNodeWithTag("inline-work").assertDoesNotExist()
         assertTrue(host.bodyReads.isEmpty())
     }
@@ -513,7 +523,7 @@ class ChatWorkTest : RiverPilotJourneyBase() {
                     ai.river.pilot.kit.ThreadKey("host", "thread"),
                     step,
                     expansion,
-                    initiallyExpanded = true,
+                    lone = true,
                     readMore = { _, _, _ -> },
                 )
                 WorkPreviewDialog(expansion) {}
@@ -553,17 +563,24 @@ class ChatWorkTest : RiverPilotJourneyBase() {
         host.publishToolHeader(edit("earlier", 217))
         settled { model.store.transcript(key).items.any { it.id == "earlier" } }
         compose.onNodeWithTag("work-other0").performClick()
+        compose.onNodeWithTag("inline-tool-earlier").performScrollTo().performClick()
         compose.onNodeWithText("+1").assertDoesNotExist()
-        compose.onNodeWithTag("work-expand").performClick()
+        compose.onNodeWithTag("work-expand").performScrollTo().performClick()
         val preview = compose.onNodeWithTag("work-preview-details").assertIsDisplayed()
         host.publishToolHeader(edit("later", 218))
         settled { model.store.transcript(key).items.any { it.id == "later" } }
         compose.onNodeWithTag("work-full-diff").assertIsDisplayed()
-        compose.onNodeWithText("earlier.kt").assertIsDisplayed()
+        compose
+            .onNode(hasText("earlier.kt") and hasAnyAncestor(hasTestTag("work-full-diff")))
+            .assertIsDisplayed()
         preview.performClick()
         compose.onNodeWithTag("work-details").assertIsDisplayed()
         compose.onNodeWithTag("work-detail-earlier").assertIsDisplayed()
-        compose.onNodeWithTag("rest-output-earlier").assertExists()
+        compose
+            .onNode(
+                hasTestTag("rest-output-earlier") and hasAnyAncestor(hasTestTag("work-details"))
+            )
+            .assertExists()
         assertTrue(host.bodyReads.isEmpty())
     }
 
@@ -591,7 +608,6 @@ class ChatWorkTest : RiverPilotJourneyBase() {
         waitFor("work-first")
         val group = compose.onNodeWithTag("work-first")
         group.performClick()
-        compose.onNodeWithTag("inline-tool-first").performClick()
         val output = compose.onNodeWithTag("rest-output-first").assertIsDisplayed()
         host.publishToolHeader(read.copy(id = "second", seq = 202))
         waitFor("explore-first")
@@ -629,7 +645,6 @@ class ChatWorkTest : RiverPilotJourneyBase() {
         host.publishToolHeader(read)
         waitFor("work-read1")
         compose.onNodeWithTag("work-read1").performClick()
-        compose.onNodeWithTag("inline-tool-read1").performClick()
         val more = compose.onNodeWithTag("rest-output-read1")
         more.performClick()
         settled { host.bodyReads.size == 1 }
@@ -661,7 +676,6 @@ class ChatWorkTest : RiverPilotJourneyBase() {
                 it.threadId == key.thread && it.isToolInFlight
             }
         compose.onNodeWithTag("work-${call.id}").performClick()
-        compose.onNodeWithTag("inline-tool-${call.id}").performClick()
         compose.onNodeWithTag("cancel-tool-${call.id}").performScrollTo().performClick()
         assertEquals(call.id, text(acted("cancel_tool"), "call"))
         assertEquals(key.thread, text(acted("cancel_tool"), "id"))
@@ -686,20 +700,23 @@ class ChatWorkTest : RiverPilotJourneyBase() {
         host.publishToolHeader(thought)
         waitFor("work-one")
         compose.onNodeWithTag("work-one").performClick()
-        val step = compose.onNodeWithTag("inline-reasoning-one")
-        step.assertTextContains("Thinking")
-        compose.onNodeWithTag("thought-body-one").assertIsDisplayed()
-        step.performClick()
+        compose
+            .onNodeWithTag("work-current-work-one", useUnmergedTree = true)
+            .assertTextContains("Thinking")
+        compose.onNodeWithTag("inline-reasoning-one").assertDoesNotExist()
+        val body = compose.onNodeWithTag("thought-body-one")
+        body.assertIsDisplayed()
+        compose.onNodeWithText("Compare the results").assertIsDisplayed()
         host.publishToolHeader(
-            thought.copy(state = ItemState.Complete, text = "Compare the two results")
+            thought.copy(state = ItemState.Complete, text = "Compare the two results\n\n")
         )
         settled {
             model.store.transcript(key).items.any {
                 it.id == "one" && it.state == ItemState.Complete
             }
         }
-        step.assertTextContains("Thought")
-        compose.onNodeWithTag("thought-body-one").assertDoesNotExist()
+        body.assertIsDisplayed()
+        compose.onNodeWithText("Compare the two results").assertIsDisplayed()
     }
 
     @Test

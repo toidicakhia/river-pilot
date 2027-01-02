@@ -43,6 +43,8 @@ import ai.river.pilot.kit.TranscriptEntry
 import ai.river.pilot.kit.TurnReading
 import androidx.compose.foundation.background
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -463,7 +465,7 @@ fun ThreadScreen(
     work?.let { opened ->
         ThreadLinks(model, key, reportMessageLinks = true) { WorkSheet(model, key, opened, inspectedStep.value, onDismiss = { work = null; inspectedStep.value = null }) }
     }
-    if (choosingModel && thread != null && host.hasRow(key.thread)) ThreadModelSheet(model, key, thread, onDismiss = { choosingModel = false })
+    if (choosingModel && thread != null && host.hasRow(key.thread)) ThreadModelSheet(model, key, thread, online = host.online, onDismiss = { choosingModel = false })
     if (forceStopping) {
         ForceStopDialog(onDismiss = { forceStopping = false }) { tools ->
             forceStopping = false
@@ -1177,6 +1179,14 @@ private fun ColumnScope.Conversation(
             !transcript.loaded && transcript.items.isEmpty() && transcript.loading,
             transcript.error != null,
         ).count { it }
+    val runs = { entry: TranscriptEntry.Work -> (entry.running && thread.isRunning) || entry.id == liveTail }
+    val summedRuns =
+        remember(entries, workActivities, thread.isRunning, liveTail) {
+            entries.map { entry ->
+                (entry as? TranscriptEntry.Work)?.takeUnless(runs)?.let { workActivities[it.id] }?.takeIf { it.folded }
+            }
+        }
+    val workLines = rememberWorkLines(store, key, list, summedRuns, lead, host.readsWork)
     // Keep the reading row stationary when "Load earlier" prepends entries above it,
     // and cancel restoration if the user scrolls elsewhere before the page arrives.
     val prependAnchorsState = remember(key) { mutableStateOf<List<Triple<String, Int, Int>>?>(null) }
@@ -1223,12 +1233,13 @@ private fun ColumnScope.Conversation(
     val latestEntries = rememberUpdatedState(entries)
     val latestLead = rememberUpdatedState(lead)
     val jump: (String) -> Unit =
-        remember(list, scope, scroll) {
+        remember(list, scope, scroll, workLines) {
             { id ->
                 val index = latestEntries.value.indexOfFirst { it.contains(id) }
                 if (index >= 0) {
                     // The reader asked to be elsewhere than the newest message.
                     scroll.follow.value = false
+                    workLines.opening = false
                     scope.launch { list.animateScrollToItem(latestLead.value + index) }
                 }
             }
@@ -1327,12 +1338,20 @@ private fun ColumnScope.Conversation(
                 visible.indexOfFirst { it.id == row.id }
             }
             if (pendingRow == row) {
-                if (index >= 0) list.scrollToItem(lead + index)
+                if (index >= 0) {
+                    workLines.opening = false
+                    list.scrollToItem(lead + index)
+                }
                 pendingRow = null
             }
         }
     }
     val dismissOnScroll = rememberDismissKeyboardOnScroll()
+    // Messages that arrive after the thread opened fade in. Ones it already had are simply there.
+    val arriving = remember(key) { !transcript.loaded && transcript.items.isEmpty() }
+    val arrived = entries.isNotEmpty()
+    val reveal = remember(key, arrived) { Animatable(if (arriving && arrived) 0f else 1f) }
+    LaunchedEffect(reveal) { reveal.animateTo(1f, tween(220)) }
     if (finding) {
         ThreadFindEffect(
             session = findSession,
@@ -1360,7 +1379,7 @@ private fun ColumnScope.Conversation(
         } else {
             TranscriptViewport(
                 Modifier.weight(1f).fillMaxWidth(),
-                Modifier.nestedScroll(dismissOnScroll).nestedScroll(pullUp),
+                Modifier.graphicsLayer { alpha = reveal.value }.nestedScroll(dismissOnScroll).nestedScroll(pullUp),
                 list,
                 showJump = !finding && !follow && list.canScrollForward,
                 jump = { pendingRow = null; follow = true; prependAnchors = null; scope.launch { list.scrollToEnd() } },
@@ -1434,7 +1453,7 @@ private fun ColumnScope.Conversation(
                                     onWork(entry, target)
                                 }
                             }
-                        TranscriptWorkRow(entry.id, activity, (entry.running && thread.isRunning) || entry.id == liveTail, store, key, scroll, list, openWork)
+                        TranscriptWorkRow(entry.id, activity, workLines, runs(entry), host.online, store, key, scroll, list, openWork)
                     }
                 }
             }
@@ -1781,11 +1800,7 @@ private fun ConversationComposerBar(
     }
     val canShowModel = snapshot.capabilities?.modelSettings == true && host.hasRow(key.thread)
     val modelChange by remember(store, key) { store.observeModelChange(key) }.collectAsStateWithLifecycle(remember(store, key) { store.modelChange(key) })
-    val pendingModel = when (val state = modelChange) {
-        is ModelChangeState.Saving -> state.requested
-        is ModelChangeState.Unconfirmed -> state.requested
-        is ModelChangeState.Refused, null -> null
-    }
+    val pendingModel = modelChange?.pending
     val defaultModelLabel = stringResource(R.string.conversation_model_default)
     val displayedModel = pendingModel?.model ?: thread.model
     val displayedEffort = pendingModel?.effort ?: thread.effort
@@ -1794,8 +1809,6 @@ private fun ConversationComposerBar(
         composerModelLabel(displayedModel, displayedEffort, displayedWindow, defaultModelLabel)
     }
     val modelChangePending = pendingModel != null
-    // Stays open through a lost connection, so what was adjusted there is not lost with it.
-    var modelMenu by remember(key, canShowModel) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         val refused = modelChange as? ModelChangeState.Refused
         if (refused != null) {
@@ -1838,27 +1851,10 @@ private fun ConversationComposerBar(
             canChooseModel = online,
             onChooseModel = {
                 keyboard?.hide()
-                modelMenu = true
+                onChooseModel()
             }.takeIf { canShowModel },
-            modelPickerOpen = choosingModel || modelMenu,
+            modelPickerOpen = choosingModel,
             modelSaving = modelChangePending,
-            modelMenu = { pill ->
-                // A question can take the pill's place. The menu must not return with it.
-                DisposableEffect(Unit) { onDispose { modelMenu = false } }
-                ModelMenu(
-                    expanded = modelMenu,
-                    onDismiss = { modelMenu = false },
-                    catalog = rememberModelCatalog(store, key.host, modelMenu),
-                    settings = pendingModel ?: thread.modelSettings,
-                    pinned = model.pinnedModels,
-                    recent = remember(key, modelMenu) { store.recentModels(key.host) },
-                    onAll = onChooseModel,
-                    onChoose = { store.setModel(key.host, key.thread, it) },
-                    enabled = online && !modelChangePending,
-                    running = thread.isRunning,
-                    button = pill,
-                )
-            },
             composerFocus = composerFocus,
             onFocusChange = { if (it) onComposerFocused() },
             attachments = {
@@ -1904,7 +1900,9 @@ private fun TranscriptMessageRow(
 private fun TranscriptWorkRow(
     id: String,
     activity: TurnReading.WorkActivity,
+    lines: WorkLines,
     running: Boolean,
+    online: Boolean,
     store: ai.river.pilot.kit.ThreadStore,
     key: ThreadKey,
     scroll: ScrollFollow,
@@ -1927,7 +1925,8 @@ private fun TranscriptWorkRow(
         expanded = !expanded
         if (expanded) scroll.follow.value = false
     }
-    WorkGroup(id, activity, running, expanded, toggle, open) {
+    val line = lines.shown(activity, running, online)
+    WorkGroup(id, activity, line.line, running, expanded, toggle, open, line.ready) {
         InlineWork(it, store, key, activity.items) { open(null) }
     }
 }

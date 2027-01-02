@@ -527,7 +527,9 @@ fn restore(
         .filter(|id| !items.contains_key(*id))
         .collect();
     if !inherited.is_empty() {
-        for item in crate::store::inherited_items(conn, thread, i64::MIN, i64::MAX, &inherited)? {
+        for item in
+            crate::store::inherited_items(conn, thread, i64::MIN, i64::MAX, &inherited, false)?
+        {
             let (Some(id), Some(seq)) =
                 (item["id"].as_str().map(str::to_owned), item["seq"].as_i64())
             else {

@@ -218,7 +218,7 @@ class ChatParityTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun collapsedWorkNamesOnlyTheRunningActivityAndKeepsDurationAndCount() {
+    fun aWorkLineNamesTheRunningStepThenWhatItDidAndHowLongItTook() {
         connect()
         val key = open(host.runningThread)
         host.publishItem(key.thread, "start", "user", "Run a sample", 100)
@@ -243,17 +243,18 @@ class ChatParityTest : RiverPilotJourneyBase() {
         waitFor("work-sweep")
         val active = compose.onNodeWithTag("work-current-work-sweep", useUnmergedTree = true)
         active.assertIsDisplayed().assertTextContains(command)
+        val time = compose.onNodeWithTag("work-time-work-sweep", useUnmergedTree = true)
+        time.assertIsDisplayed()
         val summary = compose.onNodeWithTag("work-summary-work-sweep", useUnmergedTree = true)
-        summary
-            .assertTextContains("so far", substring = true)
-            .assertTextContains("ran 1 command", substring = true)
+        summary.assertDoesNotExist()
         host.publishToolHeader(
             step.copy(state = ItemState.Complete, doneAt = "2025-01-01T00:02:00Z")
         )
         host.publishItem(key.thread, "finished", "assistant", "Complete", 102)
         waitFor("assistant-finished")
         active.assertDoesNotExist()
-        summary.assertTextContains("Worked 2 min. · ran 1 command")
+        summary.assertTextContains(command)
+        time.assertTextContains("2m 00s")
         assertTrue(host.bodyReads.isEmpty())
     }
 

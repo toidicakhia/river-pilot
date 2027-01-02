@@ -93,16 +93,28 @@ fun Item.canCancelTool(runningTools: List<String>?): Boolean =
 /** Path identity for grouped read calls. Do not deduplicate by the shortened display title. */
 fun ToolCall.readPath(): String? = namedArguments().string("path").takeIf { it.isNotBlank() }
 
+/** The pull request a call names in its `url`. */
+internal val ToolCall.pullRequest: String
+    get() =
+        namedArguments().string("url").substringAfter("/pull/", "").takeWhile(Char::isDigit).let {
+            if (it.isEmpty()) "PR" else "PR #$it"
+        }
+
 /** A readable row title. Rendering it never formats nested arguments or tool output. */
-fun ToolCall.title(active: Boolean, preferCommand: Boolean = false): String {
+fun ToolCall.title(active: Boolean, preferCommand: Boolean = false): String =
+    heading(active, preferCommand).text
+
+/** What a call did, and what it did it to. A command is all `did`. */
+data class ToolHeading(val did: String, val subject: String) {
+    val text = listOf(did, subject).filter { it.isNotEmpty() }.joinToString(" ")
+}
+
+fun ToolCall.heading(active: Boolean, preferCommand: Boolean = false): ToolHeading {
     val args = namedArguments()
     fun arg(key: String) = args.string(key)
     fun file(path: String) = path.trimEnd('/').substringAfterLast('/')
     fun tense(present: String, past: String) = if (active) present else past
-    val pr =
-        arg("url").substringAfter("/pull/", "").takeWhile(Char::isDigit).let {
-            if (it.isEmpty()) "PR" else "PR #$it"
-        }
+    val pr = pullRequest
     val (verb, subject) =
         when (name) {
             "bash",
@@ -204,9 +216,8 @@ fun ToolCall.title(active: Boolean, preferCommand: Boolean = false): String {
                         .firstOrNull { it.isNotBlank() }
                         .orEmpty()
         }
-    return listOf(verb, subject)
-        .joinToString(" ") { it.take(160).lineSequence().first().trim() }
-        .trim()
+    fun line(text: String) = text.take(160).lineSequence().first().trim()
+    return ToolHeading(line(verb), line(subject))
 }
 
 /** Only format structured arguments when the reader opens a disclosure. */

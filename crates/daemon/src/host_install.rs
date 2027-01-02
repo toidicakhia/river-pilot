@@ -19,11 +19,11 @@ use crate::{
 };
 
 type Targets = dyn Fn(&str) -> Result<Target> + Send + Sync;
-type Binaries = dyn Fn() -> Result<PathBuf> + Send + Sync;
+type Sources = dyn Fn() -> Result<crate::install::Source> + Send + Sync;
 
 pub struct Installer {
     target: Arc<Targets>,
-    binaries: Arc<Binaries>,
+    source: Arc<Sources>,
     /// Whether the builds it installs are this published desktop's own
     /// (`install::Guard::ThisDesktop`).
     published: bool,
@@ -31,12 +31,13 @@ pub struct Installer {
 
 impl Installer {
     /// This machine's: a host is reached as its links reach it
-    /// (`Target::for_host`), with the daemon builds its app carries
-    /// (`install::binaries`).
+    /// (`Target::for_host`), with the daemon builds its app carries or fetches
+    /// on demand (`install::source`).
     pub fn new() -> Self {
         Self {
+            target: Arc::new(Target::for_host),
+            source: Arc::new(crate::install::source),
             published: crate::install::bundled_builds_published(),
-            ..Self::with(Target::for_host, crate::install::binaries)
         }
     }
 
@@ -48,7 +49,7 @@ impl Installer {
     ) -> Self {
         Self {
             target: Arc::new(target),
-            binaries: Arc::new(binaries),
+            source: Arc::new(move || binaries().map(crate::install::Source::Directory)),
             published: false,
         }
     }
@@ -68,28 +69,26 @@ impl Default for Installer {
 
 impl river_pilot_core::host_install::Installer for Installer {
     fn check(&self, host: &str, show: Show) -> Work {
-        let (host, target, binaries) =
-            (host.to_owned(), self.target.clone(), self.binaries.clone());
+        let (host, target, source) = (host.to_owned(), self.target.clone(), self.source.clone());
         Box::pin(async move {
-            let (target, binaries) = (target(&host)?, binaries()?);
+            let (target, source) = (target(&host)?, source()?);
             let [connecting, ..] = install_labels(&host);
             let steps = view(1, &[connecting], show);
-            let found = crate::install::check(&target, &binaries, &steps).await?;
+            let found = crate::install::check_with_source(&target, &source, &steps).await?;
             Ok(serde_json::to_value(found)?)
         })
     }
 
     fn install(&self, host: &str, config: Config, show: Show, stoppable: Arc<Stoppable>) -> Work {
-        let (host, target, binaries) =
-            (host.to_owned(), self.target.clone(), self.binaries.clone());
+        let (host, target, source) = (host.to_owned(), self.target.clone(), self.source.clone());
         let guard = crate::install::Guard::ThisDesktop {
             published: self.published,
         };
         Box::pin(async move {
-            let (target, binaries) = (target(&host)?, binaries()?);
+            let (target, source) = (target(&host)?, source()?);
             let steps = view(INSTALL_STEPS, &install_labels(&host), show);
-            let installed = crate::install::install_stoppable(
-                &target, &binaries, &config, guard, &steps, &stoppable,
+            let installed = crate::install::install_with_source(
+                &target, &source, &config, guard, &steps, &stoppable,
             )
             .await?;
             Ok(json!({

@@ -152,6 +152,9 @@ pub struct ModelEntry {
     /// Whether this list's server takes request bodies compressed with zstd
     /// (`REQUEST_ENCODING_HEADER`).
     pub accepts_zstd: bool,
+    /// Whether this list's server supports internal stateful `/v1/responses`
+    /// (`STATEFUL_RESPONSES_HEADER`: `v1`).
+    pub accepts_stateful_responses: bool,
     /// How the signed-in account gets the model, from a service that says;
     /// `Some(None)` where it says so in a way this build cannot read.
     pub offer: Option<Option<ModelOffer>>,
@@ -180,6 +183,10 @@ pub struct ModelOffer {
     pub is_promo: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promo_ends_at_ms: Option<i64>,
+    /// Whether the account's next turn on it would be recorded. A service from
+    /// before it said so says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -320,6 +327,85 @@ impl Request {
         }
         body
     }
+
+    /// Build a stateful `/v1/responses` body (`store: true`) for endpoints
+    /// advertising stateful Responses on non-private threads:
+    /// - When `previous_response_id` is `None` (Turn 1 or reset), sends the
+    ///   full prefix (`instructions`, `tools`, `input`) with `"store": true`.
+    /// - When `previous_response_id` is `Some(prev_id)`, sends ONLY
+    ///   `previous_response_id` + `delta_input` (omitting `instructions`,
+    ///   `tools`, `tool_choice`, `parallel_tool_calls`, and prior history) so
+    ///   the server inherits the stored prefix verbatim.
+    pub fn stateful_body_for(
+        &self,
+        dialect: &Dialect,
+        previous_response_id: Option<&str>,
+        delta_input: &[Item],
+    ) -> Value {
+        let Some(prev_id) = previous_response_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            let mut body = self.body_for(dialect);
+            body["store"] = json!(true);
+            return body;
+        };
+        let web_search = self.web_search.as_ref().filter(|_| dialect.hosted_search);
+        let mut include = vec!["reasoning.encrypted_content"];
+        if web_search.is_some() {
+            include.push(crate::hosted_search::OPENAI_SOURCES);
+        }
+        let delta = input_items(delta_input, dialect, web_search.is_some());
+        let mut body = json!({
+            "model": self.model,
+            "previous_response_id": prev_id,
+            "input": delta,
+            "stream": true,
+            "store": true,
+            "include": include,
+        });
+        if let Some(key) = &dialect.cache_key {
+            body["prompt_cache_key"] = json!(key);
+        } else if let Some(thread) = &self.thread {
+            body["prompt_cache_key"] = json!(thread);
+        }
+        body
+    }
+}
+
+/// HTTP header carrying `previous_response_id` (ID only, never conversation
+/// contents) so the edge classifier can route stateful `/v1/responses`
+/// continuations early without buffering large request bodies.
+pub const PREVIOUS_RESPONSE_ID_HEADER: &str = "x-previous-response-id";
+
+/// Build the extra HTTP headers for a stateful `/v1/responses` request.
+/// Emits `x-previous-response-id` on continuation turns (ID only) and
+/// omits it on Turn 1 / full-history resets; the JSON body retains
+/// `previous_response_id` via [`Request::stateful_body_for`].
+pub fn stateful_headers_for(previous_response_id: Option<&str>) -> Vec<(&'static str, String)> {
+    previous_response_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| vec![(PREVIOUS_RESPONSE_ID_HEADER, id.to_string())])
+        .unwrap_or_default()
+}
+
+/// Returns `true` when a failed stateful `/v1/responses` call reported
+/// `previous_response_not_found` (expired/evicted/off-cell), signaling that
+/// the caller should clear `previous_response_id` and retry once with the
+/// full local conversation payload.
+pub fn is_previous_response_not_found(status: reqwest::StatusCode, body: &str) -> bool {
+    if !matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::BAD_REQUEST
+    ) {
+        return false;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["code"].as_str().map(str::to_owned))
+        .as_deref()
+        == Some("previous_response_not_found")
 }
 
 fn supports_reasoning_effort(model: &str) -> bool {
@@ -1490,6 +1576,10 @@ pub const MAX_REQUEST_BYTES_HEADER: &str = "x-river-pilot-max-request-bytes";
 /// The header a model list says the server takes compressed request bodies
 /// in: `zstd`. Without it, or with any other value, none is compressed.
 pub const REQUEST_ENCODING_HEADER: &str = "x-river-pilot-request-encoding";
+
+/// The header a model list says the server supports internal stateful
+/// `/v1/responses` (`store: true`, `previous_response_id`, prefix carry-over).
+pub const STATEFUL_RESPONSES_HEADER: &str = "x-river-pilot-stateful-responses";
 
 /// The try being sent: its `RETRY_HEADER` value, the probe it is when it
 /// asks for every thread whether a service that was down is back, and what
@@ -6358,5 +6448,53 @@ mod tests {
             Some(format!("{}...", "x".repeat(128)).as_str())
         );
         assert_eq!(header_values(&headers, "content-encoding"), None);
+    }
+
+    #[test]
+    fn stateful_responses_body_omits_prefix_on_followup_and_detects_not_found() {
+        let req = Request {
+            model: "deepseek-ai/DeepSeek-V4.1-Flash-1214-Internal".into(),
+            instructions: "You are a coding assistant.".into(),
+            input: vec![Item::user_text("turn 1"), Item::user_text("turn 2")],
+            tools: vec![json!({"type": "function", "name": "bash"})],
+            effort: Some("high".into()),
+            thread: Some("thread-1".into()),
+            tools_read_only: false,
+            force_tools_none: false,
+            web_search: None,
+        };
+        let dialect = Dialect::full();
+
+        // Turn 1: full prefix + store: true, no previous_response_id header.
+        let turn1 = req.stateful_body_for(&dialect, None, &[]);
+        assert_eq!(turn1["store"], json!(true));
+        assert!(turn1.get("previous_response_id").is_none());
+        assert!(stateful_headers_for(None).is_empty());
+        assert_eq!(turn1["instructions"], json!("You are a coding assistant."));
+        assert_eq!(turn1["tools"].as_array().unwrap().len(), 1);
+
+        // Turn 2: delta-only, omitting instructions, tools, and prior history,
+        // and emitting x-previous-response-id header alongside JSON field.
+        let delta = [Item::user_text("turn 2")];
+        let turn2 = req.stateful_body_for(&dialect, Some("resp_v1_c1_abc"), &delta);
+        assert_eq!(turn2["store"], json!(true));
+        assert_eq!(turn2["previous_response_id"], json!("resp_v1_c1_abc"));
+        assert_eq!(
+            stateful_headers_for(Some("resp_v1_c1_abc")),
+            vec![(PREVIOUS_RESPONSE_ID_HEADER, "resp_v1_c1_abc".to_string())]
+        );
+        assert!(turn2.get("instructions").is_none());
+        assert!(turn2.get("tools").is_none());
+        assert!(turn2.get("tool_choice").is_none());
+        assert_eq!(turn2["input"].as_array().unwrap().len(), 1);
+
+        assert!(is_previous_response_not_found(
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"error":{"code":"previous_response_not_found","message":"gone"}}"#,
+        ));
+        assert!(!is_previous_response_not_found(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"code":"previous_response_not_found"}}"#,
+        ));
     }
 }

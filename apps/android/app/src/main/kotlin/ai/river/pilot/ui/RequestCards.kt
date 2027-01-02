@@ -135,14 +135,16 @@ internal fun requestPreviewLine(item: Item): String? {
             .lineSequence()
             .firstOrNull { it.isNotBlank() }
             ?.trim() ?: return null
-    return if (item.kind == ItemKind.Approval) firstLine
-    else
-        when (val first = MarkdownParser.blocks(firstLine).firstOrNull()) {
-            is MarkdownBlock.Paragraph -> MarkdownParser.plain(first.inline)
-            is MarkdownBlock.Heading -> MarkdownParser.plain(first.inline)
-            else -> firstLine
-        }
+    return if (item.kind == ItemKind.Approval) firstLine else plainLine(firstLine)
 }
+
+/** One line of Markdown as it reads, without its marks. */
+internal fun plainLine(line: String): String =
+    when (val first = MarkdownParser.blocks(line).firstOrNull()) {
+        is MarkdownBlock.Paragraph -> MarkdownParser.plain(first.inline)
+        is MarkdownBlock.Heading -> MarkdownParser.plain(first.inline)
+        else -> line
+    }
 
 @Composable
 internal fun RequestToggle(

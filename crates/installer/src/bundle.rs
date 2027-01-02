@@ -13,7 +13,10 @@ use rustix::{
     process::{Pid, Signal, kill_process, test_kill_process},
 };
 
-use crate::{process, state::BuildId};
+use crate::{
+    process,
+    state::{Build, BuildId},
+};
 
 #[cfg(test)]
 pub const BUNDLE_ID: &str = "ai.river.pilot";
@@ -470,6 +473,27 @@ pub fn build(bundle: &Path) -> Result<BuildId> {
     let id = info_string(bundle, "RiverPilotBuildID")?
         .with_context(|| format!("{} has no RiverPilotBuildID", bundle.display()))?;
     BuildId::parse(&id)
+}
+
+/// The published release build (ID and channel) recorded in a bundle's
+/// `Info.plist` or `bundle.json` under `RiverPilotVersion`.
+///
+/// Fails closed when `RiverPilotVersion` is missing, is a development version
+/// (such as `0.0.0-dev`), or disagrees with `RiverPilotBuildID`.
+pub fn release_build(bundle: &Path) -> Result<Build> {
+    let version = info_string(bundle, "RiverPilotVersion")?
+        .with_context(|| format!("{} has no RiverPilotVersion", bundle.display()))?;
+    let parsed = Build::from_version(&version)
+        .with_context(|| format!("{} has non-release RiverPilotVersion", bundle.display()))?;
+    if let Some(raw_id) = info_string(bundle, "RiverPilotBuildID")? {
+        let id = BuildId::parse(&raw_id)?;
+        ensure!(
+            id == parsed.id,
+            "{} RiverPilotBuildID ({id}) disagrees with RiverPilotVersion ({version})",
+            bundle.display()
+        );
+    }
+    Ok(parsed)
 }
 
 /// The monotonic UTC Unix epoch build timestamp (seconds) recorded in a
@@ -1169,6 +1193,7 @@ where
 /// On Windows, uses a recoverable 3-rename sequence backed by deterministic
 /// [`swap_backup_path`] and [`recover_interrupted_swap`] so interruption or
 /// failure at any rename never loses the installed app or rollback bundle.
+/// Each rename waits up to ten seconds for a program Windows still holds.
 pub fn swap(staged: &Path, app: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1177,7 +1202,7 @@ pub fn swap(staged: &Path, app: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        swap_three_step_with(staged, app, |from, to| std::fs::rename(from, to))
+        swap_three_step_with(staged, app, crate::state::move_folder)
     }
 }
 
@@ -1915,5 +1940,72 @@ mod tests {
                 assert!(!has_pending_swap_recovery(&app));
             }
         }
+    }
+
+    #[test]
+    fn release_build_parses_channel_and_rejects_dev_or_mismatched_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_meta = |app: &Path, version: &str, build_id: Option<&str>| {
+            fs_err::create_dir_all(app).unwrap();
+            if cfg!(target_os = "macos") {
+                fs_err::create_dir_all(app.join("Contents")).unwrap();
+                let id_xml = build_id
+                    .map(|id| format!("<key>RiverPilotBuildID</key><string>{id}</string>"))
+                    .unwrap_or_default();
+                fs_err::write(
+                    app.join("Contents/Info.plist"),
+                    format!(
+                        "<dict><key>RiverPilotVersion</key><string>{version}</string>{id_xml}</dict>"
+                    ),
+                )
+                .unwrap();
+            } else {
+                let mut map = serde_json::Map::new();
+                map.insert(
+                    "RiverPilotVersion".to_owned(),
+                    serde_json::Value::String(version.to_owned()),
+                );
+                if let Some(id) = build_id {
+                    map.insert(
+                        "RiverPilotBuildID".to_owned(),
+                        serde_json::Value::String(id.to_owned()),
+                    );
+                }
+                fs_err::write(
+                    app.join(LINUX_INFO),
+                    serde_json::Value::Object(map).to_string(),
+                )
+                .unwrap();
+            }
+        };
+
+        let rel_app = dir.path().join("release.app");
+        write_meta(&rel_app, "0.0.0+261231-c0f2653b", Some("261231-c0f2653b"));
+        let rel = release_build(&rel_app).unwrap();
+        assert_eq!(rel.id, BuildId::parse("261231-c0f2653b").unwrap());
+        assert_eq!(rel.channel, crate::state::Channel::Release);
+
+        let main_app = dir.path().join("main.app");
+        write_meta(
+            &main_app,
+            "0.0.0+261231-c0f2653b.main",
+            Some("261231-c0f2653b"),
+        );
+        let main = release_build(&main_app).unwrap();
+        assert_eq!(main.id, BuildId::parse("261231-c0f2653b").unwrap());
+        assert_eq!(main.channel, crate::state::Channel::Main);
+
+        let dev_app = dir.path().join("dev.app");
+        write_meta(&dev_app, "0.0.0-dev", None);
+        assert!(release_build(&dev_app).is_err());
+
+        let mismatch_app = dir.path().join("mismatch.app");
+        write_meta(
+            &mismatch_app,
+            "0.0.0+261231-c0f2653b",
+            Some("261231-aaaaaaaa"),
+        );
+        let err = release_build(&mismatch_app).unwrap_err().to_string();
+        assert!(err.contains("disagrees"), "{err}");
     }
 }

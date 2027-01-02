@@ -5,6 +5,8 @@ on:
   # releases on every push to main, a release-* tag, or a release dispatch.
   # A main-only Play bundle dispatch uploads an AAB artifact without publishing;
   # a package-ownership dispatch builds only an inert signed proof APK.
+  # Signed APKs and Play bundles need explicit publisher pages: the public
+  # checkout omits the private App Store metadata used by the local fallback.
   push:
     branches: [main]
     tags: ['release-*']
@@ -16,6 +18,10 @@ on:
         default: false
       play_bundle:
         description: Prepare a signed Google Play AAB artifact without publishing (main only)
+        type: boolean
+        default: false
+      export_play_signing_key:
+        description: Encrypt the existing signing key for the reviewed Google Play recipient (main only)
         type: boolean
         default: false
       ownership_snippet:
@@ -51,13 +57,20 @@ jobs:
           EVENT: ${{ github.event_name }}
           RELEASE: ${{ inputs.release }}
           PLAY_BUNDLE: ${{ inputs.play_bundle }}
+          EXPORT_PLAY_SIGNING_KEY: ${{ inputs.export_play_signing_key }}
           OWNERSHIP_SNIPPET: ${{ inputs.ownership_snippet }}
           OWNERSHIP_CERTIFICATE: ${{ inputs.ownership_certificate }}
         run: |
           set -euo pipefail
           mode=app
           if [ "$EVENT" = workflow_dispatch ]; then
-            if [ -n "$OWNERSHIP_SNIPPET" ]; then
+            if [ "$EXPORT_PLAY_SIGNING_KEY" = true ]; then
+              if [ "$RELEASE" = true ] || [ "$PLAY_BUNDLE" = true ] || [ -n "$OWNERSHIP_SNIPPET" ] || [ -n "$OWNERSHIP_CERTIFICATE" ]; then
+                echo "A signing-key export cannot be combined with another Android artifact" >&2
+                exit 1
+              fi
+              mode=key-export
+            elif [ -n "$OWNERSHIP_SNIPPET" ]; then
               if [ "$RELEASE" = true ] || [ "$PLAY_BUNDLE" = true ] || [ -z "$OWNERSHIP_CERTIFICATE" ]; then
                 echo "An ownership proof needs its eligible certificate and cannot be combined with a release or Play bundle" >&2
                 exit 1
@@ -74,7 +87,7 @@ jobs:
               mode=play
             fi
             if [ "$mode" != app ] && [ "$GITHUB_REF" != refs/heads/main ]; then
-              echo "Play artifacts and ownership proofs must use reviewed main" >&2
+              echo "Play artifacts, ownership proofs and signing-key exports must use reviewed main" >&2
               exit 1
             fi
           fi
@@ -87,7 +100,7 @@ jobs:
   native:
     name: River Pilot Android native library (${{ matrix.abi }})
     needs: options
-    if: needs.options.outputs.mode != 'ownership'
+    if: needs.options.outputs.mode == 'app' || needs.options.outputs.mode == 'play'
     runs-on: ubuntu-latest
     # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
     # ends instead of holding a runner for hours.
@@ -149,7 +162,7 @@ jobs:
   test:
     name: River Pilot Android tests (advisory)
     needs: options
-    if: needs.options.outputs.mode != 'ownership'
+    if: needs.options.outputs.mode == 'app' || needs.options.outputs.mode == 'play'
     runs-on: ubuntu-latest
     # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
     # ends instead of holding a runner for hours.
@@ -389,6 +402,8 @@ jobs:
       - name: Build and sign
         id: build
         env:
+          RIVER_PILOT_PRIVACY_URL: ${{ vars.RIVER_PILOT_PRIVACY_URL }}
+          RIVER_PILOT_SUPPORT_URL: ${{ vars.RIVER_PILOT_SUPPORT_URL }}
           RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
           RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
           RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
@@ -398,6 +413,8 @@ jobs:
           PLAY_BUNDLE: ${{ needs.options.outputs.mode == 'play' }}
         run: |
           set -euo pipefail
+          : "${RIVER_PILOT_PRIVACY_URL:?Set the privacy URL release variable}"
+          : "${RIVER_PILOT_SUPPORT_URL:?Set the support URL release variable}"
           args=("$GITHUB_RUN_NUMBER")
           if [ "$PLAY_BUNDLE" = true ]; then args+=(--play); fi
           apps/android/scripts/android-release.sh "${args[@]}" | tee "$RUNNER_TEMP/release.log"
@@ -422,7 +439,7 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Attest build provenance
-        if: needs.options.outputs.mode != 'play'
+        if: needs.options.outputs.mode != 'play' && env.RELEASE_SKIPPED != 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: ${{ runner.temp }}/android-SHA256SUMS
@@ -482,3 +499,46 @@ jobs:
           path: ${{ runner.temp }}/river-pilot-ownership.apk
           if-no-files-found: error
           retention-days: 1
+
+  signing-key-export:
+    name: Encrypt the signing key for Google Play
+    needs: options
+    if: needs.options.outputs.mode == 'key-export' && github.ref == 'refs/heads/main'
+    environment: mobile-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Encrypt the existing key using Google's pinned PEPK tool
+        env:
+          RIVER_PILOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_BASE64 }}
+          RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
+          RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
+          RIVER_PILOT_ANDROID_KEY_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 apps/android/scripts/android-play-signing-key-export.py \
+            "$RUNNER_TEMP/google-play-encrypted-signing-key.zip"
+
+      - name: Upload only the Google-encrypted signing key
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: river-pilot-google-play-encrypted-signing-key
+          path: ${{ runner.temp }}/google-play-encrypted-signing-key.zip
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove the encrypted transfer file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/google-play-encrypted-signing-key.zip"

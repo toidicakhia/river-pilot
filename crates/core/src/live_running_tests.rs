@@ -275,6 +275,7 @@ async fn all_readers_resolve_newer_live_running_item_and_preserve_invariants() -
             from: Some(0),
             through: None,
             item: None,
+            lean: false,
         },
     )
     .await?;
@@ -295,6 +296,7 @@ async fn all_readers_resolve_newer_live_running_item_and_preserve_invariants() -
             from: None,
             through: None,
             item: Some(reply_id.into()),
+            lean: false,
         },
     )
     .await?;

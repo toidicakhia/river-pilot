@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.BuildConfig
 import ai.river.pilot.R
 import ai.river.pilot.RiverPilotApplication
 import ai.river.pilot.SampleMode
@@ -60,7 +61,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -207,7 +207,6 @@ fun PairingScreen(
             if (sampleMode != null && SampleMode.isLink(text)) sampleMode.enter()
             else model.pair(text)
         },
-        onTrySample = sampleMode?.let { it::enter },
         onCancel = model::cancelPairing,
         offline = { PairingOffline(model, ink = LaunchTheme.ink) },
         openSettings = {
@@ -252,7 +251,6 @@ internal fun PairingContent(
     offline: @Composable () -> Unit,
     openSettings: () -> Unit,
     readClipboard: () -> String?,
-    onTrySample: (() -> Unit)? = null,
     // Never rememberSaveable: links carry a bearer code. Keep them only while switching steps.
     entry: PairingEntryState = remember { PairingEntryState() },
 ) {
@@ -315,7 +313,6 @@ internal fun PairingContent(
                         PairingWelcome(
                             reducedMotion = reducedMotion,
                             onNext = { page = PairingPage.Computer },
-                            onTrySample = onTrySample,
                         )
                     PairingPage.Computer ->
                         PairingComputerStep(
@@ -375,7 +372,7 @@ internal fun AddComputerScreen(model: AppModel, onBack: () -> Unit) {
 
 /** The first thing a new user sees: whose app this is, what it is for, and one way on. */
 @Composable
-private fun PairingWelcome(reducedMotion: Boolean, onNext: () -> Unit, onTrySample: (() -> Unit)?) {
+private fun PairingWelcome(reducedMotion: Boolean, onNext: () -> Unit) {
     var arrived by remember { mutableStateOf(reducedMotion) }
     LaunchedEffect(Unit) { arrived = true }
     val scale by
@@ -436,22 +433,9 @@ private fun PairingWelcome(reducedMotion: Boolean, onNext: () -> Unit, onTrySamp
                 onClick = onNext,
                 modifier = Modifier.fillMaxWidth().testTag("pairing-start"),
             )
-            if (onTrySample != null) {
-                TextButton(
-                    onClick = onTrySample,
-                    modifier = Modifier.fillMaxWidth().testTag("sample-try"),
-                ) {
-                    Text(
-                        stringResource(R.string.sample_try),
-                        color = LaunchTheme.ink,
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                }
-                Text(
-                    stringResource(R.string.sample_description),
-                    color = LaunchTheme.muted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
+            if (BuildConfig.PRIVACY_URL.isNotEmpty() || BuildConfig.SUPPORT_URL.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                SettingsSection { PublisherPages() }
             }
         },
     )

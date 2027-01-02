@@ -169,6 +169,47 @@ pub struct Found {
     pub installed: Option<String>,
 }
 
+/// How `install` acquires remote Linux daemon binaries: either from a local
+/// directory (`RIVER_PILOT_DAEMON_DIR` or bundled `Resources/daemon/`), or
+/// on demand from the running desktop's pinned release tag with minisign
+/// verification and local caching.
+#[derive(Clone)]
+pub enum Source {
+    Directory(std::path::PathBuf),
+    OnDemand {
+        build: river_pilot_installer::Build,
+        cache_dir: std::path::PathBuf,
+        fetcher: Arc<dyn DaemonFetcher>,
+    },
+}
+
+/// Downloads, minisign-verifies, and extracts the remote Linux daemon ELF
+/// binary for `build` and `platform`.
+pub trait DaemonFetcher: Send + Sync {
+    fn fetch(
+        &self,
+        build: &river_pilot_installer::Build,
+        platform: &str,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>>;
+}
+
+/// Production [`DaemonFetcher`] pulling strictly from `build`'s pinned release
+/// tag and failing closed on any signature, archive, or ELF mismatch.
+pub struct ReleaseDaemonFetcher;
+
+impl DaemonFetcher for ReleaseDaemonFetcher {
+    fn fetch(
+        &self,
+        build: &river_pilot_installer::Build,
+        platform: &str,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>> {
+        let archive = river_pilot_installer::download_daemon_archive(build, platform, progress)?;
+        river_pilot_installer::extract_verified_daemon_binary(&archive, &build.id, platform)
+    }
+}
+
 /// Checks what `target` has of River Pilot, as `install`'s first step does and
 /// with its label: one round trip, waiting through a Tailscale SSH check
 /// for up to `PROBE_DEADLINE`. Changes nothing on the host.
@@ -184,6 +225,147 @@ pub async fn check(target: &Target, binaries: &Path, steps: &Steps) -> Result<Fo
         },
         platform: probe.platform,
         build: probe.hash,
+        installed,
+    })
+}
+
+/// Checks what `target` has of River Pilot using `source` (bundled directory
+/// or verified on-demand release fetch). Changes nothing on the host.
+pub async fn check_with_source(target: &Target, source: &Source, steps: &Steps) -> Result<Found> {
+    match source {
+        Source::Directory(dir) => check(target, dir, steps).await,
+        Source::OnDemand {
+            build,
+            cache_dir,
+            fetcher,
+        } => check_on_demand(target, build, cache_dir, fetcher, steps).await,
+    }
+}
+
+async fn check_on_demand(
+    target: &Target,
+    build: &river_pilot_installer::Build,
+    cache_dir: &Path,
+    fetcher: &Arc<dyn DaemonFetcher>,
+    steps: &Steps,
+) -> Result<Found> {
+    let host = target.name.as_str();
+    let [label, ..] = install_labels(host);
+    let cached = load_all_cached(cache_dir, build);
+    let cached_hashes: Vec<(String, String)> = cached
+        .iter()
+        .map(|b| (b.platform.clone(), b.hash.clone()))
+        .collect();
+    let (probe, target_build) = steps
+        .step(
+            &label,
+            async {
+                steps.detail("checking its platform and what it has installed");
+                let probe = probe_on_demand(
+                    target,
+                    &cached_hashes,
+                    PROBE_DEADLINE,
+                    &steps.host_reporter(host),
+                )
+                .await?;
+                if let Some(local) = cached.iter().find(|b| b.platform == probe.platform) {
+                    return Ok((probe, Some(local.clone())));
+                }
+                if probe.current_build.as_deref() == Some(build.id.as_str())
+                    && probe.current.is_some()
+                {
+                    // The host already runs this exact build; linking works
+                    // completely offline without downloading the Linux binary.
+                    return Ok((probe, None));
+                }
+                match resolve_on_demand_build(
+                    host,
+                    build,
+                    &probe.platform,
+                    cache_dir,
+                    fetcher,
+                    steps,
+                )
+                .await
+                {
+                    Ok(local) => Ok((probe, Some(local))),
+                    Err(err) if probe.current.is_some() => {
+                        // Offline or GitHub unreachable, but the host already
+                        // has River Pilot installed: report it as another build
+                        // so the user can still choose "Add without updating".
+                        tracing::warn!(
+                            host = %host,
+                            platform = %probe.platform,
+                            error = %format!("{err:#}"),
+                            "on-demand daemon fetch failed during host check; leaving existing remote daemon linkable"
+                        );
+                        Ok((probe, None))
+                    }
+                    Err(err) => Err(err),
+                }
+            },
+            |(probe, local)| {
+                let (is_current, target_hash) = match local {
+                    Some(local) => (
+                        probe.installed || probe.current.as_deref() == Some(local.hash.as_str()),
+                        local.hash.as_str(),
+                    ),
+                    None => {
+                        let current_match =
+                            probe.current_build.as_deref() == Some(build.id.as_str());
+                        let label = if current_match {
+                            probe.current.as_deref().unwrap_or(build.id.as_str())
+                        } else {
+                            build.id.as_str()
+                        };
+                        (current_match, label)
+                    }
+                };
+                if is_current {
+                    format!(
+                        "{host} runs {}; it has river-pilot-daemon {target_hash}",
+                        probe.platform
+                    )
+                } else {
+                    format!(
+                        "{host} runs {}; river-pilot-daemon {target_hash} is new there",
+                        probe.platform
+                    )
+                }
+            },
+        )
+        .await?;
+
+    let installed = probe.current.clone();
+    if let Some(local) = target_build {
+        let river_pilot = match installed.as_deref() {
+            None => RiverPilot::Missing,
+            Some(current) if current == local.hash => RiverPilot::Current,
+            Some(_) => RiverPilot::Old,
+        };
+        return Ok(Found {
+            river_pilot,
+            platform: probe.platform,
+            build: local.hash,
+            installed,
+        });
+    }
+    let current = installed
+        .as_deref()
+        .context("on-demand check missing both local build and installed remote hash")?;
+    let is_current = probe.current_build.as_deref() == Some(build.id.as_str());
+    Ok(Found {
+        river_pilot: if is_current {
+            RiverPilot::Current
+        } else {
+            RiverPilot::Old
+        },
+        platform: probe.platform,
+        build: if is_current {
+            current.to_owned()
+        } else {
+            build.id.to_string()
+        },
         installed,
     })
 }
@@ -265,6 +447,246 @@ pub async fn install(
         &Stoppable::default(),
     )
     .await
+}
+
+/// Installs or updates the daemon on `target` using `source` (bundled
+/// directory or verified on-demand release fetch).
+pub async fn install_with_source(
+    target: &Target,
+    source: &Source,
+    config: &Config,
+    guard: Guard,
+    steps: &Steps,
+    stoppable: &Stoppable,
+) -> Result<Installed> {
+    match source {
+        Source::Directory(dir) => {
+            install_stoppable(target, dir, config, guard, steps, stoppable).await
+        }
+        Source::OnDemand {
+            build,
+            cache_dir,
+            fetcher,
+        } => {
+            install_on_demand(
+                target, build, cache_dir, fetcher, config, guard, steps, stoppable,
+            )
+            .await
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "install_on_demand mirrors install_named with on-demand build, cache dir, and verifier-backed fetcher"
+)]
+async fn install_on_demand(
+    target: &Target,
+    release_build: &river_pilot_installer::Build,
+    cache_dir: &Path,
+    fetcher: &Arc<dyn DaemonFetcher>,
+    config: &Config,
+    guard: Guard,
+    steps: &Steps,
+    stoppable: &Stoppable,
+) -> Result<Installed> {
+    let host = target.name.as_str();
+    let [connecting, uploading, starting] = install_labels(host);
+    let cached = load_all_cached(cache_dir, release_build);
+    let cached_hashes: Vec<(String, String)> = cached
+        .iter()
+        .map(|b| (b.platform.clone(), b.hash.clone()))
+        .collect();
+    let probed = steps
+        .step(
+            &connecting,
+            async {
+                steps.detail("checking its platform and what it has installed");
+                probe_on_demand(
+                    target,
+                    &cached_hashes,
+                    PROBE_DEADLINE,
+                    &steps.host_reporter(host),
+                )
+                .await
+            },
+            |probe| {
+                let has_build = probe.installed
+                    || probe.current_build.as_deref() == Some(release_build.id.as_str());
+                let shown = probe
+                    .hash
+                    .as_deref()
+                    .or_else(|| has_build.then_some(probe.current.as_deref()).flatten())
+                    .unwrap_or(release_build.id.as_str());
+                if has_build {
+                    format!(
+                        "{host} runs {}; it has river-pilot-daemon {shown}",
+                        probe.platform
+                    )
+                } else {
+                    format!(
+                        "{host} runs {}; river-pilot-daemon {shown} is new there",
+                        probe.platform
+                    )
+                }
+            },
+        )
+        .await?;
+
+    let started = Instant::now();
+    let (build, uploaded) = steps
+        .step(
+            &uploading,
+            async {
+                // Keep stoppable continuously OPEN across download and upload so
+                // cancel never observes a transient HELD window before upload begins.
+                stoppable.open();
+                let build = match cached.iter().find(|b| b.platform == probed.platform) {
+                    Some(local) => local.clone(),
+                    None => {
+                        let fetched = resolve_on_demand_build(
+                            host,
+                            release_build,
+                            &probed.platform,
+                            cache_dir,
+                            fetcher,
+                            steps,
+                        )
+                        .await?;
+                        if stoppable.is_stopped() {
+                            bail!("install canceled");
+                        }
+                        fetched
+                    }
+                };
+                let already_installed = (probed.installed
+                    && probed.hash.as_deref() == Some(build.hash.as_str()))
+                    || (probed.current.as_deref() == Some(build.hash.as_str())
+                        && probed.current_dir.as_deref() == Some(build.hash.as_str()));
+                if already_installed {
+                    if !stoppable.close() {
+                        bail!("install canceled");
+                    }
+                    debug!(remote = %host, hash = %build.hash, "river-pilot-daemon build already installed");
+                    return Ok((build, 0u64));
+                }
+                let sent = crate::ssh::upload_unless_stopped(
+                    target,
+                    &build,
+                    &crate::ssh::data_root(),
+                    "daemon",
+                    "755",
+                    &|| stoppable.close(),
+                    &steps.transfer_reporter(host),
+                )
+                .await?;
+                Ok((build, sent))
+            },
+            |(build, sent)| match sent {
+                0 => format!(
+                    "{host} already has river-pilot-daemon {}; nothing to upload",
+                    build.hash
+                ),
+                sent => format!(
+                    "Uploaded river-pilot-daemon ({}) at {}, checksum verified",
+                    human_bytes(*sent),
+                    rate(*sent, started)
+                ),
+            },
+        )
+        .await?;
+
+    let probe = Probe {
+        platform: probed.platform,
+        hash: build.hash.clone(),
+        installed: probed.installed && probed.hash.as_deref() == Some(build.hash.as_str()),
+        current: probed.current,
+        host_id: probed.host_id,
+        config_present: probed.config_present,
+    };
+    let named = published_build(guard).or_else(|| Some(release_build.id.clone()));
+    let named_timestamp = published_build_timestamp(guard);
+
+    finish_install(
+        target,
+        &build,
+        named.as_ref(),
+        named_timestamp,
+        &probe,
+        uploaded,
+        config,
+        guard,
+        steps,
+        &starting,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "finish_install shares swap_check and step-3 daemon start between bundled and on-demand install flows"
+)]
+async fn finish_install(
+    target: &Target,
+    build: &Build,
+    named: Option<&river_pilot_installer::BuildId>,
+    named_timestamp: Option<u64>,
+    probe: &Probe,
+    uploaded: u64,
+    config: &Config,
+    guard: Guard,
+    steps: &Steps,
+    starting_label: &str,
+) -> Result<Installed> {
+    let host = target.name.as_str();
+    swap_check(target, build, guard, &steps.host_reporter(host))
+        .await
+        .with_context(|| {
+            format!(
+                "refusing to install river-pilot-daemon {} on {host}",
+                build.hash
+            )
+        })?;
+    steps
+        .step(
+            starting_label,
+            async {
+                steps.detail(&format!(
+                    "starting river-pilot-daemon {} and waiting for it to answer",
+                    build.hash
+                ));
+                start(
+                    target,
+                    build,
+                    named,
+                    named_timestamp,
+                    probe,
+                    uploaded,
+                    config,
+                    &steps.host_reporter(host),
+                )
+                .await
+            },
+            |installed| {
+                if let Some(to) = installed.status["movedTo"]["host"].as_str() {
+                    return format!(
+                        "river-pilot-daemon {} installed on {host}; it stays idle while its store is moved to {to}",
+                        installed.hash
+                    );
+                }
+                format!(
+                    "river-pilot-daemon {} running on {host}, pid {}; its config {}",
+                    installed.hash,
+                    installed.status["pid"],
+                    if installed.config_written {
+                        "seeded from this Mac's"
+                    } else {
+                        "kept"
+                    },
+                )
+            },
+        )
+        .await
 }
 
 /// `install`, opening `stoppable` while it uploads: the host is untouched
@@ -377,54 +799,19 @@ pub async fn install_named(
             },
         )
         .await?;
-    swap_check(target, build, guard, &steps.host_reporter(host))
-        .await
-        .with_context(|| {
-            format!(
-                "refusing to install river-pilot-daemon {} on {host}",
-                build.hash
-            )
-        })?;
-    steps
-        .step(
-            &starting,
-            async {
-                steps.detail(&format!(
-                    "starting river-pilot-daemon {} and waiting for it to answer",
-                    build.hash
-                ));
-                start(
-                    target,
-                    build,
-                    named,
-                    named_timestamp,
-                    &probe,
-                    uploaded,
-                    config,
-                    &steps.host_reporter(host),
-                )
-                .await
-            },
-            |installed| {
-                if let Some(to) = installed.status["movedTo"]["host"].as_str() {
-                    return format!(
-                        "river-pilot-daemon {} installed on {host}; it stays idle while its store is moved to {to}",
-                        installed.hash
-                    );
-                }
-                format!(
-                    "river-pilot-daemon {} running on {host}, pid {}; its config {}",
-                    installed.hash,
-                    installed.status["pid"],
-                    if installed.config_written {
-                        "seeded from this Mac's"
-                    } else {
-                        "kept"
-                    },
-                )
-            },
-        )
-        .await
+    finish_install(
+        target,
+        build,
+        named,
+        named_timestamp,
+        &probe,
+        uploaded,
+        config,
+        guard,
+        steps,
+        &starting,
+    )
+    .await
 }
 
 struct Probe {
@@ -1555,6 +1942,318 @@ if [ -f "$c" ]; then echo "RIVER_PILOT_CONFIG"; fi
     Ok(probe)
 }
 
+struct OnDemandProbe {
+    platform: String,
+    hash: Option<String>,
+    installed: bool,
+    current: Option<String>,
+    current_build: Option<String>,
+    current_dir: Option<String>,
+    host_id: Option<String>,
+    config_present: bool,
+}
+
+async fn probe_on_demand(
+    target: &Target,
+    cached_hashes: &[(String, String)],
+    deadline: Duration,
+    report: &(dyn Fn(&str) + Send + Sync),
+) -> Result<OnDemandProbe> {
+    let data = remote_data();
+    let config_var = remote_config();
+    let daemon = river_pilot_core::flavor::current().installer.daemon_name;
+    let x86_hash = cached_hashes
+        .iter()
+        .find(|(p, _)| p == "linux-x86_64")
+        .map(|(_, h)| h.as_str())
+        .unwrap_or("");
+    let arm_hash = cached_hashes
+        .iter()
+        .find(|(p, _)| p == "linux-aarch64")
+        .map(|(_, h)| h.as_str())
+        .unwrap_or("");
+    let script = format!(
+        r#"u="$(uname -s)-$(uname -m)"
+h=""
+case "$u" in
+Linux-x86_64|Linux-amd64) p=linux-x86_64; h='{x86_hash}';;
+Linux-aarch64|Linux-arm64) p=linux-aarch64; h='{arm_hash}';;
+*) echo "RIVER_PILOT_UNSUPPORTED $u"; exit 0;;
+esac
+{data}
+{config_var}
+if [ -n "$h" ]; then
+  if [ -x "$d/daemon/$h/{daemon}" ]; then echo "RIVER_PILOT_HAVE $p $h"; else echo "RIVER_PILOT_MISSING $p $h"; fi
+else
+  echo "RIVER_PILOT_PLATFORM $p"
+fi
+b="$d/daemon/current/{daemon}"
+if [ -x "$b" ]; then echo "RIVER_PILOT_CURRENT $( (sha256sum "$b" 2>/dev/null || shasum -a 256 "$b") | cut -c1-16)"; fi
+cd_target="$(readlink "$d/daemon/current" 2>/dev/null || true)"
+if [ -n "$cd_target" ]; then printf 'RIVER_PILOT_CURRENT_DIR %s\n' "$(basename "$cd_target" | tr '\n\r' '  ')"; fi
+cb="$d/daemon/current/build-id"
+if [ -f "$cb" ]; then printf 'RIVER_PILOT_CURRENT_BUILD %s\n' "$(tr '\n\r' '  ' < "$cb" 2>/dev/null || true)"; fi
+printf 'RIVER_PILOT_HOST_ID %s\n' "$(tr '\n\r' '  ' < "$d/remote-control-host-id" 2>/dev/null || true)"
+if [ -f "$c" ]; then echo "RIVER_PILOT_CONFIG"; fi
+"#
+    );
+    let output = first_contact(target, &script, deadline, report).await?;
+    let mut probed = OnDemandProbe {
+        platform: String::new(),
+        hash: None,
+        installed: false,
+        current: None,
+        current_build: None,
+        current_dir: None,
+        host_id: None,
+        config_present: false,
+    };
+    let value = |line: &str| {
+        line.split_once(' ')
+            .map(|(_, value)| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    for line in output.lines() {
+        if let Some(platform) = line.strip_prefix("RIVER_PILOT_UNSUPPORTED ") {
+            bail!(
+                "{} runs {platform}; River Pilot ships {daemon} for {}",
+                target.name,
+                river_pilot_installer::REMOTE_LINUX_PLATFORMS.join(", ")
+            );
+        } else if let Some(rest) = line
+            .strip_prefix("RIVER_PILOT_HAVE ")
+            .or_else(|| line.strip_prefix("RIVER_PILOT_MISSING "))
+        {
+            let (platform, hash) = rest
+                .split_once(' ')
+                .with_context(|| format!("unreadable probe line {line:?}"))?;
+            probed.platform = platform.to_owned();
+            probed.hash = Some(hash.to_owned());
+            probed.installed = line.starts_with("RIVER_PILOT_HAVE ");
+        } else if let Some(platform) = line.strip_prefix("RIVER_PILOT_PLATFORM ") {
+            probed.platform = platform.trim().to_owned();
+        } else if let Some(raw_dir) = line.strip_prefix("RIVER_PILOT_CURRENT_DIR ") {
+            let trimmed = raw_dir.trim();
+            if !trimmed.is_empty() {
+                probed.current_dir = Some(trimmed.to_owned());
+            }
+        } else if let Some(raw_build) = line.strip_prefix("RIVER_PILOT_CURRENT_BUILD ") {
+            let trimmed = raw_build.trim();
+            if !trimmed.is_empty() {
+                probed.current_build = Some(trimmed.to_owned());
+            }
+        } else if line.starts_with("RIVER_PILOT_CURRENT") {
+            probed.current = Some(value(line).unwrap_or_else(|| "unknown".to_owned()));
+        } else if line == "RIVER_PILOT_HOST_ID" {
+            probed.host_id = None;
+        } else if let Some(rest) = line.strip_prefix("RIVER_PILOT_HOST_ID ") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                validate_host_id(trimmed)
+                    .with_context(|| format!("invalid host id reported by {}", target.name))?;
+                probed.host_id = Some(trimmed.to_owned());
+            }
+        } else if line.starts_with("RIVER_PILOT_CONFIG") {
+            probed.config_present = true;
+        }
+    }
+    if probed.platform.is_empty() {
+        bail!(
+            "probing {} printed no platform line; output was: {}",
+            target.name,
+            output.trim()
+        );
+    }
+    Ok(probed)
+}
+
+fn cache_build_slug(build: &river_pilot_installer::Build) -> String {
+    match build.channel {
+        river_pilot_installer::Channel::Release => build.id.to_string(),
+        river_pilot_installer::Channel::Main => format!("main-{}", build.id),
+    }
+}
+
+fn load_cached(
+    cache_dir: &Path,
+    build: &river_pilot_installer::Build,
+    platform: &str,
+) -> Option<Build> {
+    let daemon = river_pilot_core::flavor::current().installer.daemon_name;
+    let dir = cache_dir.join(cache_build_slug(build)).join(platform);
+    let path = dir.join(daemon);
+    let sha_path = dir.join(format!("{daemon}.sha256"));
+    let expected = fs_err::read_to_string(&sha_path).ok()?;
+    let expected = expected.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = fs_err::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let actual = crate::ssh::sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return None;
+    }
+    Some(Build {
+        platform: platform.to_owned(),
+        path,
+        hash: actual[..16].to_owned(),
+        size: bytes.len() as u64,
+    })
+}
+
+fn load_all_cached(cache_dir: &Path, build: &river_pilot_installer::Build) -> Vec<Build> {
+    river_pilot_installer::REMOTE_LINUX_PLATFORMS
+        .iter()
+        .filter_map(|platform| load_cached(cache_dir, build, platform))
+        .collect()
+}
+
+fn set_owner_only_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Atomically stores a minisign-verified Linux daemon binary under
+/// `<cache_dir>/<build>/<platform>/` with a SHA-256 integrity sidecar.
+///
+/// Old cached build directories are intentionally left untouched here so no
+/// concurrent install can ever race deletion; pruning ships separately where
+/// nothing can race.
+fn store_cached(
+    cache_dir: &Path,
+    build: &river_pilot_installer::Build,
+    platform: &str,
+    bytes: &[u8],
+) -> Result<Build> {
+    let daemon = river_pilot_core::flavor::current().installer.daemon_name;
+    let slug = cache_build_slug(build);
+    let build_dir = cache_dir.join(&slug);
+    let dir = build_dir.join(platform);
+    fs_err::create_dir_all(&dir)?;
+    set_owner_only_dir(cache_dir)?;
+    set_owner_only_dir(&build_dir)?;
+    set_owner_only_dir(&dir)?;
+
+    let full_sha = crate::ssh::sha256_hex(bytes);
+    let nonce = uuid::Uuid::new_v4();
+    let bin_tmp = dir.join(format!(".{daemon}.{nonce}.tmp"));
+    let sha_tmp = dir.join(format!(".{daemon}.sha256.{nonce}.tmp"));
+    let bin_dst = dir.join(daemon);
+    let sha_dst = dir.join(format!("{daemon}.sha256"));
+
+    let write_result = (|| -> Result<()> {
+        {
+            let mut file = fs_err::File::create(&bin_tmp)?;
+            std::io::Write::write_all(&mut file, bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            }
+            file.sync_all()?;
+        }
+        // std::fs::rename is atomic on both Unix and Windows (ReplaceIfExists).
+        // If a concurrent writer wins a rename race on Windows with identical
+        // verified bytes, fall through when load_cached confirms the exact hash.
+        if let Err(err) = fs_err::rename(&bin_tmp, &bin_dst) {
+            let _ = fs_err::remove_file(&bin_tmp);
+            if load_cached(cache_dir, build, platform)
+                .is_none_or(|existing| existing.hash != full_sha[..16])
+            {
+                return Err(err.into());
+            }
+        }
+        {
+            let mut file = fs_err::File::create(&sha_tmp)?;
+            std::io::Write::write_all(&mut file, format!("{full_sha}\n").as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.sync_all()?;
+        }
+        if let Err(err) = fs_err::rename(&sha_tmp, &sha_dst) {
+            let _ = fs_err::remove_file(&sha_tmp);
+            if load_cached(cache_dir, build, platform)
+                .is_none_or(|existing| existing.hash != full_sha[..16])
+            {
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs_err::remove_file(&bin_tmp);
+        let _ = fs_err::remove_file(&sha_tmp);
+    }
+    write_result?;
+
+    Ok(Build {
+        platform: platform.to_owned(),
+        path: bin_dst,
+        hash: full_sha[..16].to_owned(),
+        size: bytes.len() as u64,
+    })
+}
+
+async fn resolve_on_demand_build(
+    host: &str,
+    build: &river_pilot_installer::Build,
+    platform: &str,
+    cache_dir: &Path,
+    fetcher: &Arc<dyn DaemonFetcher>,
+    steps: &Steps,
+) -> Result<Build> {
+    if let Some(cached) = load_cached(cache_dir, build, platform) {
+        return Ok(cached);
+    }
+    let daemon = river_pilot_core::flavor::current().installer.daemon_name;
+    steps.detail(&format!(
+        "downloading {daemon} for {platform} (build {})",
+        build.id
+    ));
+    let build_owned = build.clone();
+    let platform_owned = platform.to_owned();
+    let cache_owned = cache_dir.to_path_buf();
+    let fetcher = Arc::clone(fetcher);
+    let report_detail = steps.detail_reporter();
+    let fetched = tokio::task::spawn_blocking(move || -> Result<Build> {
+        let bytes = fetcher.fetch(&build_owned, &platform_owned, &mut |received, total| {
+            let detail = match total {
+                Some(total) if total > 0 => format!(
+                    "downloading {daemon} for {platform_owned} ({} of {})",
+                    human_bytes(received),
+                    human_bytes(total)
+                ),
+                _ => format!(
+                    "downloading {daemon} for {platform_owned} ({})",
+                    human_bytes(received)
+                ),
+            };
+            report_detail(&detail);
+        })?;
+        store_cached(&cache_owned, &build_owned, &platform_owned, &bytes)
+    })
+    .await
+    .context("daemon download task failed")?;
+    fetched.map_err(|err| {
+        anyhow::anyhow!(
+            "Could not download {daemon} for {platform} (build {}): {err:#}. Connect this computer to the internet, install River Pilot directly on {host} with install.sh, or set RIVER_PILOT_DAEMON_DIR to a local daemon directory.",
+            build.id
+        )
+    })
+}
+
 /// Runs `script` on the host and returns its stdout. Each line ssh writes
 /// to stderr, its own and the script's, goes to `report` as it arrives, so
 /// a login check's URL reaches the user while River Pilot waits on it. With a
@@ -1963,6 +2662,43 @@ fn key_variable(id: &str) -> String {
 pub fn bundled_builds_published() -> bool {
     river_pilot_core::app::BUILD.get().is_some()
         && std::env::var_os("RIVER_PILOT_DAEMON_DIR").is_none()
+}
+
+/// Resolves where this process obtains remote Linux daemon binaries:
+/// `RIVER_PILOT_DAEMON_DIR`, else bundled `Resources/daemon/` (macOS) or
+/// `<exe_dir>/daemon/` (Linux) when present and populated, else verified
+/// on-demand download from the running published app bundle's pinned release.
+pub fn source() -> Result<Source> {
+    if let Some(directory) = std::env::var_os("RIVER_PILOT_DAEMON_DIR") {
+        return Ok(Source::Directory(directory.into()));
+    }
+    let exe = std::env::current_exe().context("locating the river-pilot binary")?;
+    let resources = if cfg!(target_os = "macos") {
+        exe.parent()
+            .and_then(Path::parent)
+            .map(|contents| contents.join("Resources").join("daemon"))
+    } else {
+        exe.parent().map(|bundle| bundle.join("daemon"))
+    }
+    .context("the river-pilot binary is not inside an app bundle")?;
+    let daemon = river_pilot_core::flavor::current().installer.daemon_name;
+    if resources.is_dir() && Builds::scan(&resources, daemon).is_ok() {
+        return Ok(Source::Directory(resources));
+    }
+    if let Ok(bundle) = river_pilot_installer::bundle_of(&exe)
+        && let Ok(build) = river_pilot_installer::bundle_release_build(&bundle)
+    {
+        let cache_dir = crate::dirs::Dirs::from_env()?.root.join("daemon-cache");
+        return Ok(Source::OnDemand {
+            build,
+            cache_dir,
+            fetcher: Arc::new(ReleaseDaemonFetcher),
+        });
+    }
+    bail!(
+        "no daemon binaries in {}; build them with `just daemon` and set RIVER_PILOT_DAEMON_DIR",
+        resources.display()
+    );
 }
 
 /// Where the desktop's `river-pilot` binary finds the daemon builds:
@@ -4386,6 +5122,473 @@ esac
                 remote_home.join(".local/share/river-pilot/remote-control-host-id")
             )?,
             "valid-host-1"
+        );
+        Ok(())
+    }
+
+    struct StubFetcher {
+        calls: std::sync::atomic::AtomicUsize,
+        payload: std::result::Result<Vec<u8>, String>,
+    }
+
+    impl StubFetcher {
+        fn ok(bytes: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                payload: Ok(bytes),
+            })
+        }
+
+        fn err(message: &str) -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                payload: Err(message.to_owned()),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl DaemonFetcher for StubFetcher {
+        fn fetch(
+            &self,
+            _build: &river_pilot_installer::Build,
+            _platform: &str,
+            progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<Vec<u8>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.payload {
+                Ok(bytes) => {
+                    progress(bytes.len() as u64, Some(bytes.len() as u64));
+                    Ok(bytes.clone())
+                }
+                Err(msg) => bail!("{msg}"),
+            }
+        }
+    }
+
+    fn fake_linux_daemon_script(tag: &str) -> Vec<u8> {
+        format!(
+            r#"#!/bin/sh
+# tag: {tag}
+case "$1" in
+  help)
+    [ "$2" = swap-check ] && exit 0
+    exit 1
+    ;;
+  swap-check)
+    echo '{{"linkLevel":0}}'
+    ;;
+  start)
+    exit 0
+    ;;
+  stop)
+    exit 0
+    ;;
+  status)
+    h="$( (sha256sum "$0" 2>/dev/null || shasum -a 256 "$0") | cut -c1-16 )"
+    echo "{{\"running\":true,\"version\":\"daemon $h\",\"pid\":42}}"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#
+        )
+        .into_bytes()
+    }
+
+    fn fake_linux_ssh_target(dir: &Path, remote_home: &Path, arch: &str) -> Result<Target> {
+        let bin = no_user_manager(dir)?;
+        // Fake `uname` so the test simulates Linux x86_64/aarch64 on any host OS.
+        river_pilot_harness::fixture::executable(
+            &bin.join("uname"),
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  -s) echo Linux;;
+  -m) echo {arch};;
+  *) echo Linux;;
+esac
+"#
+            ),
+        )?;
+        let ssh = dir.join("fake-linux-ssh");
+        river_pilot_harness::fixture::executable(
+            &ssh,
+            format!(
+                "#!/bin/sh\n{settings}for last; do :; done\nexport HOME='{home}' PATH='{bin}':\"$PATH\"\nunset RIVER_PILOT_DATA_DIR RIVER_PILOT_CONFIG_DIR XDG_DATA_HOME XDG_CONFIG_HOME\numask 022\nexec sh -c \"$last\"\n",
+                settings = river_pilot_harness::fixture::SSH_SETTINGS,
+                home = remote_home.display(),
+                bin = bin.display(),
+            ),
+        )?;
+        Ok(Target {
+            name: "linux-box".into(),
+            program: ssh,
+            destination: "linux-box".into(),
+            forward_agent: false,
+            ssh_options: Vec::new(),
+            iroh_proxy: None,
+        })
+    }
+
+    fn test_release_build(id: &str) -> river_pilot_installer::Build {
+        river_pilot_installer::Build {
+            id: river_pilot_installer::BuildId::parse(id).unwrap(),
+            channel: river_pilot_installer::Channel::Release,
+        }
+    }
+
+    #[tokio::test]
+    async fn on_demand_install_fetches_caches_uploads_and_relinks_without_refetching() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let remote_home = dir.path().join("remote-home");
+        let cache_dir = dir.path().join("daemon-cache");
+        fs_err::create_dir_all(&remote_home)?;
+        let target = fake_linux_ssh_target(dir.path(), &remote_home, "x86_64")?;
+
+        let daemon_bytes = fake_linux_daemon_script("new");
+        let expected_hash = crate::ssh::sha256_hex(&daemon_bytes)[..16].to_owned();
+        let fetcher = StubFetcher::ok(daemon_bytes);
+        let source = Source::OnDemand {
+            build: test_release_build("261231-c0f2653b"),
+            cache_dir: cache_dir.clone(),
+            fetcher: fetcher.clone(),
+        };
+
+        // 1. First check on a fresh host fetches once and caches.
+        let steps = Steps::new(1);
+        let found = check_with_source(&target, &source, &steps).await?;
+        assert_eq!(found.river_pilot, RiverPilot::Missing);
+        assert_eq!(found.platform, "linux-x86_64");
+        assert_eq!(found.build, expected_hash);
+        assert_eq!(fetcher.count(), 1);
+
+        // 2. Install uses the cached binary without refetching and writes build-id.
+        let steps = Steps::new(INSTALL_STEPS);
+        let installed = install_with_source(
+            &target,
+            &source,
+            &Config::default(),
+            Guard::ThisDesktop { published: true },
+            &steps,
+            &Stoppable::default(),
+        )
+        .await?;
+        assert_eq!(installed.platform, "linux-x86_64");
+        assert_eq!(installed.hash, expected_hash);
+        assert!(installed.uploaded > 0);
+        assert_eq!(fetcher.count(), 1, "install must reuse cached binary");
+        assert_eq!(
+            fs_err::read_to_string(
+                remote_home
+                    .join(".local/share/river-pilot/daemon")
+                    .join(&expected_hash)
+                    .join("build-id")
+            )?
+            .trim(),
+            "261231-c0f2653b"
+        );
+
+        // 3. Relinking reports Current and uploads 0 bytes with 0 refetches.
+        let steps = Steps::new(1);
+        let relink_check = check_with_source(&target, &source, &steps).await?;
+        assert_eq!(relink_check.river_pilot, RiverPilot::Current);
+        assert_eq!(
+            relink_check.installed.as_deref(),
+            Some(expected_hash.as_str())
+        );
+        let steps = Steps::new(INSTALL_STEPS);
+        let relink_install = install_with_source(
+            &target,
+            &source,
+            &Config::default(),
+            Guard::ThisDesktop { published: true },
+            &steps,
+            &Stoppable::default(),
+        )
+        .await?;
+        assert_eq!(relink_install.uploaded, 0);
+        assert_eq!(fetcher.count(), 1, "relink must never refetch");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn on_demand_upgrade_replaces_older_host_preserving_config_and_host_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let remote_home = dir.path().join("remote-home");
+        let cache_dir = dir.path().join("daemon-cache");
+        let remote_data = remote_home.join(".local/share/river-pilot");
+        let remote_cfg = remote_home.join(".config/river-pilot");
+        fs_err::create_dir_all(remote_data.join("daemon/oldhash00000000"))?;
+        fs_err::create_dir_all(&remote_cfg)?;
+        let old_bytes = fake_linux_daemon_script("old");
+        let old_hash = crate::ssh::sha256_hex(&old_bytes)[..16].to_owned();
+        let old_dir = remote_data.join("daemon").join(&old_hash);
+        fs_err::create_dir_all(&old_dir)?;
+        fs_err::write(old_dir.join("river-pilot-daemon"), &old_bytes)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs_err::set_permissions(
+                old_dir.join("river-pilot-daemon"),
+                std::fs::Permissions::from_mode(0o755),
+            )?;
+        }
+        // Older host predates build-id file.
+        std::os::unix::fs::symlink(&old_dir, remote_data.join("daemon/current"))?;
+        fs_err::write(remote_data.join("remote-control-host-id"), "legacy-host-42")?;
+        fs_err::write(
+            remote_cfg.join("config.toml"),
+            "defaultModel = \"keep-me\"\n",
+        )?;
+
+        let target = fake_linux_ssh_target(dir.path(), &remote_home, "aarch64")?;
+        let new_bytes = fake_linux_daemon_script("new-arm64");
+        let new_hash = crate::ssh::sha256_hex(&new_bytes)[..16].to_owned();
+        let fetcher = StubFetcher::ok(new_bytes);
+        let source = Source::OnDemand {
+            build: test_release_build("261231-c0f2653b"),
+            cache_dir,
+            fetcher: fetcher.clone(),
+        };
+
+        let found = check_with_source(&target, &source, &Steps::new(1)).await?;
+        assert_eq!(found.river_pilot, RiverPilot::Old);
+        assert_eq!(found.platform, "linux-aarch64");
+        assert_eq!(found.installed.as_deref(), Some(old_hash.as_str()));
+        assert_eq!(found.build, new_hash);
+
+        let installed = install_with_source(
+            &target,
+            &source,
+            &Config::default(),
+            Guard::ThisDesktop { published: true },
+            &Steps::new(INSTALL_STEPS),
+            &Stoppable::default(),
+        )
+        .await?;
+        assert_eq!(installed.hash, new_hash);
+        assert_eq!(installed.host_id, "legacy-host-42");
+        assert!(!installed.config_written);
+        assert_eq!(
+            fs_err::read_to_string(remote_cfg.join("config.toml"))?,
+            "defaultModel = \"keep-me\"\n"
+        );
+        assert_eq!(fetcher.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bundled_directory_source_works_with_zero_network_calls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let remote_home = dir.path().join("remote-home");
+        let bundled = dir.path().join("bundled");
+        fs_err::create_dir_all(&remote_home)?;
+        fs_err::create_dir_all(bundled.join("linux-x86_64"))?;
+        let bytes = fake_linux_daemon_script("bundled");
+        let expected_hash = crate::ssh::sha256_hex(&bytes)[..16].to_owned();
+        fs_err::write(bundled.join("linux-x86_64/river-pilot-daemon"), &bytes)?;
+
+        let target = fake_linux_ssh_target(dir.path(), &remote_home, "x86_64")?;
+        let source = Source::Directory(bundled);
+        let found = check_with_source(&target, &source, &Steps::new(1)).await?;
+        assert_eq!(found.river_pilot, RiverPilot::Missing);
+        assert_eq!(found.build, expected_hash);
+
+        let installed = install_with_source(
+            &target,
+            &source,
+            &Config::default(),
+            Guard::ThisDesktop { published: false },
+            &Steps::new(INSTALL_STEPS),
+            &Stoppable::default(),
+        )
+        .await?;
+        assert_eq!(installed.hash, expected_hash);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn on_demand_offline_links_matching_host_and_fails_cleanly_when_missing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache_dir = dir.path().join("daemon-cache");
+        let offline_fetcher = StubFetcher::err("network unreachable");
+        let source = Source::OnDemand {
+            build: test_release_build("261231-c0f2653b"),
+            cache_dir: cache_dir.clone(),
+            fetcher: offline_fetcher.clone(),
+        };
+
+        // 1. Fresh host with no daemon: offline check & install fail cleanly with guidance.
+        let fresh_home = dir.path().join("fresh-home");
+        fs_err::create_dir_all(&fresh_home)?;
+        let fresh_target = fake_linux_ssh_target(dir.path(), &fresh_home, "x86_64")?;
+        let err = check_with_source(&fresh_target, &source, &Steps::new(1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("install.sh"), "{err}");
+        assert!(err.contains("RIVER_PILOT_DAEMON_DIR"), "{err}");
+        let err = install_with_source(
+            &fresh_target,
+            &source,
+            &Config::default(),
+            Guard::ThisDesktop { published: true },
+            &Steps::new(INSTALL_STEPS),
+            &Stoppable::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("install.sh"), "{err}");
+        assert!(
+            !fresh_home.join(".local/share/river-pilot/daemon").exists(),
+            "failed offline install must leave remote host untouched"
+        );
+        assert!(
+            !cache_dir.exists(),
+            "failed offline fetch must leave no partial cache files"
+        );
+
+        // 2. Host already running this exact build (e.g. via install.sh): offline check sees Current with 0 fetches.
+        let current_home = dir.path().join("current-home");
+        let cur_dir = current_home.join(".local/share/river-pilot/daemon/261231-c0f2653b");
+        fs_err::create_dir_all(&cur_dir)?;
+        let cur_bytes = fake_linux_daemon_script("same-build");
+        let cur_hash = crate::ssh::sha256_hex(&cur_bytes)[..16].to_owned();
+        fs_err::write(cur_dir.join("river-pilot-daemon"), &cur_bytes)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs_err::set_permissions(
+                cur_dir.join("river-pilot-daemon"),
+                std::fs::Permissions::from_mode(0o755),
+            )?;
+        }
+        fs_err::write(cur_dir.join("build-id"), "261231-c0f2653b\n")?;
+        std::os::unix::fs::symlink(
+            &cur_dir,
+            current_home.join(".local/share/river-pilot/daemon/current"),
+        )?;
+        let calls_before = offline_fetcher.count();
+        let current_target = fake_linux_ssh_target(dir.path(), &current_home, "x86_64")?;
+        let found = check_with_source(&current_target, &source, &Steps::new(1)).await?;
+        assert_eq!(found.river_pilot, RiverPilot::Current);
+        assert_eq!(found.installed.as_deref(), Some(cur_hash.as_str()));
+        assert_eq!(
+            offline_fetcher.count(),
+            calls_before,
+            "matching build-id must not call network"
+        );
+
+        // 3. Host running an older build while offline: check still returns Old ("Add without updating"),
+        // while install fails plainly without touching the host.
+        fs_err::write(cur_dir.join("build-id"), "261230-aaaaaaaa\n")?;
+        let found_old = check_with_source(&current_target, &source, &Steps::new(1)).await?;
+        assert_eq!(found_old.river_pilot, RiverPilot::Old);
+        assert_eq!(found_old.installed.as_deref(), Some(cur_hash.as_str()));
+        let install_err = install_with_source(
+            &current_target,
+            &source,
+            &Config::default(),
+            Guard::ThisDesktop { published: true },
+            &Steps::new(INSTALL_STEPS),
+            &Stoppable::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(install_err.contains("install.sh"), "{install_err}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn on_demand_corrupted_cache_fails_closed_and_refetches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let remote_home = dir.path().join("remote-home");
+        let cache_dir = dir.path().join("daemon-cache");
+        fs_err::create_dir_all(&remote_home)?;
+        let build = test_release_build("261231-c0f2653b");
+        let clean_bytes = fake_linux_daemon_script("clean");
+        let clean_hash = crate::ssh::sha256_hex(&clean_bytes)[..16].to_owned();
+
+        // Populate cache, then tamper with the cached binary on disk.
+        let cached = store_cached(&cache_dir, &build, "linux-x86_64", &clean_bytes)?;
+        fs_err::write(&cached.path, b"corrupted-binary")?;
+        assert!(
+            load_cached(&cache_dir, &build, "linux-x86_64").is_none(),
+            "corrupted cache entry must fail closed"
+        );
+
+        let target = fake_linux_ssh_target(dir.path(), &remote_home, "x86_64")?;
+        let fetcher = StubFetcher::ok(clean_bytes);
+        let source = Source::OnDemand {
+            build,
+            cache_dir,
+            fetcher: fetcher.clone(),
+        };
+        let found = check_with_source(&target, &source, &Steps::new(1)).await?;
+        assert_eq!(found.build, clean_hash);
+        assert_eq!(fetcher.count(), 1, "tampered cache must trigger refetch");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn on_demand_install_cancels_cleanly_during_download_without_touching_host() -> Result<()>
+    {
+        struct CancelingFetcher {
+            stoppable: Arc<Stoppable>,
+            bytes: Vec<u8>,
+        }
+        impl DaemonFetcher for CancelingFetcher {
+            fn fetch(
+                &self,
+                _build: &river_pilot_installer::Build,
+                _platform: &str,
+                _progress: &mut dyn FnMut(u64, Option<u64>),
+            ) -> Result<Vec<u8>> {
+                assert!(
+                    self.stoppable.stop(),
+                    "stoppable must be OPEN during on-demand download"
+                );
+                Ok(self.bytes.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let remote_home = dir.path().join("remote-home");
+        let cache_dir = dir.path().join("daemon-cache");
+        fs_err::create_dir_all(&remote_home)?;
+        let target = fake_linux_ssh_target(dir.path(), &remote_home, "x86_64")?;
+        let stoppable = Arc::new(Stoppable::default());
+        let fetcher = Arc::new(CancelingFetcher {
+            stoppable: Arc::clone(&stoppable),
+            bytes: fake_linux_daemon_script("canceled"),
+        });
+        let source = Source::OnDemand {
+            build: test_release_build("261231-c0f2653b"),
+            cache_dir,
+            fetcher,
+        };
+
+        let err = install_with_source(
+            &target,
+            &source,
+            &Config::default(),
+            Guard::ThisDesktop { published: true },
+            &Steps::new(INSTALL_STEPS),
+            &stoppable,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("canceled"), "{err}");
+        assert!(
+            !remote_home.join(".local/share/river-pilot/daemon").exists(),
+            "canceled download must never touch the remote host"
         );
         Ok(())
     }

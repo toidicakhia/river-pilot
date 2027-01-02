@@ -91,10 +91,13 @@
     <string name="model_loading">Loading models…</string>
     <string name="model_load_failed">Couldn’t load models. Try again</string>
     <string name="model_none">No model matches.</string>
-    <string name="model_effort">Reasoning effort</string>
+    <string name="model_effort">Effort</string>
     <string name="model_window">Context window</string>
-    <string name="model_all">All models…</string>
-    <string name="model_all_title">All models</string>
+    <string name="model_title">Model</string>
+    <string name="model_close">Close</string>
+    <string name="model_more">More models</string>
+    <string name="model_recent">Recent</string>
+    <string name="model_suggested">Suggested</string>
     <string name="model_pin">Pin %1$s</string>
     <string name="model_pinned">Pinned</string>
     <plurals name="model_show_older">

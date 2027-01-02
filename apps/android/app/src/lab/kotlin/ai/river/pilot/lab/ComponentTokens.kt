@@ -193,9 +193,9 @@ internal fun IconSamples() {
             R.drawable.ic_dictate to "Dictate",
             R.drawable.ic_thread_arrow_up to "Send",
             R.drawable.ic_transcript_error to "Error",
-            R.drawable.ic_tool_document to "Document",
-            R.drawable.ic_tool_terminal to "Terminal",
-            R.drawable.ic_tool_web to "Web",
+            R.drawable.ic_step_search to "Search",
+            R.drawable.ic_step_command to "Terminal",
+            R.drawable.ic_step_web to "Web",
         )
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),

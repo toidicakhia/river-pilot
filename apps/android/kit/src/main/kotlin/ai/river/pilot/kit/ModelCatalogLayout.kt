@@ -97,7 +97,9 @@ data class ModelSectionRow(
 )
 
 data class ModelSection(
-    /** Stable key: `"pinned"`, `"provider:<groupId>"`, [OLDER], or `"search"`. */
+    /**
+     * Stable key: `"provider:<groupId>"`, [OLDER], `"search"`, or one of the quick page's three.
+     */
     val id: String,
     /** Visible heading, or null for search results and older versions. */
     val title: String?,
@@ -106,6 +108,11 @@ data class ModelSection(
     companion object {
         /** Superseded versions of every provider, last, for the list to keep collapsed. */
         const val OLDER = "older"
+
+        // The sections of [quickSections], which the app gives their headings.
+        const val PINNED = "pinned"
+        const val RECENT = "recent"
+        const val SUGGESTED = "suggested"
     }
 }
 
@@ -114,7 +121,6 @@ private val datedSuffixRegex = Regex("-(20\\d\\d-?\\d\\d-?\\d\\d)$")
 private val paramSizeRegex =
     Regex("(^|[-_ ])(\\d+(?:\\.\\d+)?[bm])(?=$|[-_ :]|\\z)", RegexOption.IGNORE_CASE)
 private val familyPartsRegex = Regex("^(\\D+?)(\\d+(?:[.-]\\d+)*)(.*)$")
-private val ownHeadings = setOf("Pinned")
 private const val QUICK_ROWS = 4
 
 /**
@@ -172,7 +178,6 @@ private fun groupHeadingsOf(models: List<ModelOption>): Map<String, String> {
     val headings = LinkedHashMap(names)
     while (true) {
         val counts = HashMap<String, Int>()
-        for (reserved in ownHeadings) counts[reserved] = 1
         for (heading in headings.values) counts[heading] = (counts[heading] ?: 0) + 1
         val colliding =
             headings.entries.filter { (id, heading) ->
@@ -265,12 +270,11 @@ private class CatalogContext(
     val pinned = pinnedIds.distinct().mapNotNull { catalogById[it] }
     val pinnedSet = pinned.mapTo(HashSet()) { it.id }
     val configuredOrder = list.providers?.takeIf { it.isNotEmpty() } ?: ModelList.OWNER_ORDER
-    val older =
-        olderModelIds(listed).toMutableSet().apply {
-            remove(current)
-            remove(list.defaultModel)
-            removeAll(pinnedSet)
-        }
+
+    /** Versions a newer one replaced, but for the current model, the default one and [shown]. */
+    fun olderBut(shown: Collection<String>): Set<String> =
+        olderModelIds(listed) - shown.toSet() - setOfNotNull(current, list.defaultModel)
+
     val recentOrder =
         (sequenceOf(current) + recentIds.asSequence())
             .map { it.trim() }
@@ -375,10 +379,11 @@ fun ModelList.quickModels(
     recentIds: List<String> = emptyList(),
 ): List<ModelSectionRow> {
     val ctx = CatalogContext(this, current, pinnedIds, recentIds)
+    val replaced = ctx.olderBut(pinnedIds)
     fun recent(option: ModelOption) = ctx.recencyRank(option.id) < ctx.recentOrder.size
     val others =
         ctx.allModels
-            .filter { it.id !in ctx.pinnedSet && (recent(it) || it.id !in ctx.older) }
+            .filter { it.id !in ctx.pinnedSet && (recent(it) || it.id !in replaced) }
             .sortedWith(
                 compareBy<ModelOption> { ctx.recencyRank(it.id) }
                     .thenBy { it.id != defaultModel }
@@ -391,13 +396,31 @@ fun ModelList.quickModels(
 }
 
 /**
- * The whole catalog: pinned models, then each provider's latest, then every older version. A
+ * [quickModels] in sections: the pinned ones, then the rest. The rest are recent only when each has
+ * been used here, the current one included. Otherwise some only fill the list, and it says so.
+ */
+fun ModelList.quickSections(
+    current: String,
+    pinnedIds: List<String> = emptyList(),
+    recentIds: List<String> = emptyList(),
+): List<ModelSection> {
+    val (pinned, others) = quickModels(current, pinnedIds, recentIds).partition { it.pinned }
+    val recent = others.all { it.option.id == current || it.option.id in recentIds }
+    val rest = if (recent) ModelSection.RECENT else ModelSection.SUGGESTED
+    return listOf(ModelSection(ModelSection.PINNED, null, pinned), ModelSection(rest, null, others))
+        .filter { it.rows.isNotEmpty() }
+}
+
+/**
+ * The whole catalog: each provider's latest and pinned models, then every older version. Only the
+ * [shownPins] count as pinned for that, so a page that keeps them leaves a row it pins in place. A
  * [query] gives one ranked section instead, older versions included.
  */
 fun ModelList.sections(
     current: String,
     query: String = "",
     pinnedIds: List<String> = emptyList(),
+    shownPins: List<String> = pinnedIds,
 ): List<ModelSection> {
     val ctx = CatalogContext(this, current, pinnedIds, emptyList())
     if (query.isNotBlank()) {
@@ -406,13 +429,10 @@ fun ModelList.sections(
     }
     fun outside(options: List<ModelOption>) =
         options.map { ctx.rowFor(it, source = ctx.headingOf(it)) }
+    val replaced = ctx.olderBut(shownPins)
     val (older, latest) =
-        ctx.allModels
-            .filterNot { it.id in ctx.pinnedSet }
-            .sortedWith(ctx.byProviderAndNewest)
-            .partition { it.id in ctx.older }
+        ctx.allModels.sortedWith(ctx.byProviderAndNewest).partition { it.id in replaced }
     return buildList {
-        if (ctx.pinned.isNotEmpty()) add(ModelSection("pinned", "Pinned", outside(ctx.pinned)))
         for ((group, options) in latest.groupBy(::groupKeyOf)) {
             val rows = options.map { ctx.rowFor(it, source = null) }
             add(ModelSection("provider:$group", ctx.headings.getValue(group), rows))

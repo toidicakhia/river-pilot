@@ -7,11 +7,13 @@ import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 # Run directly, the scripts folder is on the path; imported as
@@ -65,6 +67,16 @@ fi
 printf '%s\\n' "$*" > "$HOME/linux-installer-args"
 [ -n "${FAKE_DAEMON_FAILS:-}" ] || touch "$HOME/daemon-active"
 """
+
+
+def windows_program(*, signed):
+    """A PE32+ header, its certificate table given a size as signtool leaves it."""
+    program = bytearray(b"windows app executable".ljust(512, b"\0"))
+    if signed:
+        struct.pack_into("<I", program, 0x3C, 64)
+        struct.pack_into("<H", program, 64 + 24, 0x20B)
+        struct.pack_into("<II", program, 64 + 24 + 112 + 4 * 8, 480, 32)
+    return bytes(program)
 
 
 class DistributionTests(unittest.TestCase):
@@ -134,9 +146,8 @@ class DistributionTests(unittest.TestCase):
         icons.mkdir(parents=True)
         (icons / "icon.icns").write_bytes(b"icns")
         shutil.copytree(SCRIPTS / "dmg", self.script_root / "scripts" / "dmg")
-        shutil.copyfile(
-            SCRIPTS / "release.sh", self.script_root / "scripts" / "release.sh"
-        )
+        for name in ("release.sh", "unsigned-windows-files.py"):
+            shutil.copyfile(SCRIPTS / name, self.script_root / "scripts" / name)
         wire = self.script_root / "crates" / "core" / "src" / "link" / "wire.rs"
         wire.parent.mkdir(parents=True)
         shutil.copyfile(SCRIPTS.parent / "crates" / "core" / "src" / "link" / "wire.rs", wire)
@@ -201,13 +212,13 @@ class DistributionTests(unittest.TestCase):
             ).decode()
             + "\n"
         )
-        # The scripts read XDG_*, RIVER_PILOT_*, and AUTO_RELEASE_MAIN; a runner's own
+        # The scripts read XDG_*, RIVER_PILOT_*, AUTO_RELEASE_MAIN, and WINDOWS_SIGNING; a runner's own
         # (including river-pilot.yml's workflow env) must not leak into these tests.
         inherited = {
             key: value
             for key, value in os.environ.items()
             if not key.startswith(("XDG_", "RIVER_PILOT_"))
-            and key not in ("AUTO_RELEASE_MAIN", "GH_TOKEN", "GITHUB_TOKEN")
+            and key not in ("AUTO_RELEASE_MAIN", "WINDOWS_SIGNING", "GH_TOKEN", "GITHUB_TOKEN")
         }
         self.env = {
             **inherited,
@@ -477,6 +488,17 @@ class DistributionTests(unittest.TestCase):
         assert manifest["build_id"] == BUILD_ID
         assert "River-Pilot.dmg" not in json.dumps(manifest)
 
+    def test_dmg_size_guard_warns_above_50_mib_without_failing(self):
+        # At or below 50 MiB (52,428,800 B): logs size with no warning.
+        under = self.run_script("scripts/release.sh", mode="validate", MOCK_HDIUTIL_DMG_SIZE="52428800")
+        assert "River-Pilot.dmg size: 52428800 bytes" in under.stdout
+        assert "::warning title=River-Pilot.dmg exceeds 50 MiB::" not in under.stdout
+
+        # Above 50 MiB: emits an advisory warning without failing publication.
+        over = self.run_script("scripts/release.sh", mode="validate", MOCK_HDIUTIL_DMG_SIZE="52428801")
+        assert "River-Pilot.dmg size: 52428801 bytes" in over.stdout
+        assert "::warning title=River-Pilot.dmg exceeds 50 MiB::" in over.stdout
+
     def test_the_release_channel_build_is_the_latest_release_and_main_is_not(self):
         self.add_all_desktops()
         self.run_script("scripts/release.sh")
@@ -700,6 +722,36 @@ class DistributionTests(unittest.TestCase):
         )
         assert self.state()["latest"] == "river-pilot/260928-22222222"
         assert "moving latest release from withdrawn river-pilot/260930-bbbbbbbb back to complete ancestor river-pilot/260928-22222222" in result.stdout
+
+    def test_windows_signing_never_moves_latest_to_an_unsigned_ancestor(self):
+        self.env.pop("WINDOWS_ASSETS", None)
+        self.add_linux_desktop("x86_64")
+        self.add_linux_desktop("aarch64")
+        for signed in (False, True):
+            with self.subTest(signed=signed):
+                self.save({"calls": [], "releases": {}, "next_asset": 0})
+                self.seed_complete_release("river-pilot/260928-22222222", "c" * 40)
+                self.seed_complete_release(
+                    "river-pilot/260930-bbbbbbbb", "b" * 40, make_latest=True
+                )
+                installer = next(
+                    asset["id"]
+                    for asset in self.state()["releases"]["river-pilot/260928-22222222"]["assets"]
+                    if asset["name"] == "River-Pilot-windows-x86_64-setup.exe"
+                )
+                (self.root / f"asset-{installer}").write_bytes(windows_program(signed=signed))
+                result = self.run_script(
+                    "scripts/release.sh",
+                    expected=0 if signed else 1,
+                    WINDOWS_SIGNING="true",
+                    MOCK_COMPARISONS=json.dumps({"b" * 40: "behind", "c" * 40: "ahead"}),
+                    MOCK_AHEAD_BY=json.dumps({"c" * 40: 2}),
+                )
+                if signed:
+                    assert self.state()["latest"] == "river-pilot/260928-22222222"
+                else:
+                    assert self.state()["latest"] == "river-pilot/260930-bbbbbbbb"
+                    assert "its installer is not signed" in result.stderr
 
     def test_rollback_to_partial_release_fails_if_no_complete_ancestor_can_replace_withdrawn_latest(
         self,
@@ -989,6 +1041,132 @@ class DistributionTests(unittest.TestCase):
         assert len(comparisons) == 2
         assert all(
             f"repos/{REPO}/compare/{'c' * 40}...{SHA}" in call for call in comparisons
+        )
+
+    def test_main_push_skips_when_superseded_and_publishes_when_tip(self):
+        newer = "b" * 40
+        self.seed_channel(tag="river-pilot/main")
+        self.seed_channel(tag="river-pilot/latest", seed_target=True)
+        previous = self.state()["releases"]
+
+        # Superseded push on main skips cleanly before any remote write.
+        (self.root / "github-env").write_text("")
+        result = self.publish_main(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            MOCK_MAIN_SHA=newer,
+        )
+        assert f"superseded by {newer}; its changes ship with the newer run" in result.stdout
+        assert "RELEASE_SKIPPED=true" in (self.root / "github-env").read_text().splitlines()
+        assert self.state()["releases"] == previous
+        assert not any(
+            call[0] in ("codesign", "security") or "POST" in call
+            for call in self.state()["calls"]
+        )
+
+        # Superseded push with an existing unfinished draft skips without
+        # mutating the draft or its uploaded assets.
+        state = self.state()
+        draft_tag = f"river-pilot/main-{BUILD_ID}"
+        draft_release = {
+            "id": 777,
+            "tag_name": draft_tag,
+            "target_commitish": SHA,
+            "draft": True,
+            "prerelease": True,
+            "body": "partial",
+            "assets": [{"id": 1, "name": "River-Pilot.app.tar.gz", "state": "uploaded"}],
+        }
+        state["releases"][draft_tag] = draft_release
+        self.save(state)
+        (self.root / "github-env").write_text("")
+        calls_before = len(self.state()["calls"])
+        draft_res = self.publish_main(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            MOCK_MAIN_SHA=newer,
+        )
+        assert f"superseded by {newer}; its changes ship with the newer run" in draft_res.stdout
+        assert "RELEASE_SKIPPED=true" in (self.root / "github-env").read_text().splitlines()
+        assert self.state()["releases"][draft_tag] == draft_release
+        assert not any(
+            call[0] in ("codesign", "security") or "POST" in call or "DELETE" in call
+            for call in self.state()["calls"][calls_before:]
+        )
+        state = self.state()
+        del state["releases"][draft_tag]
+        self.save(state)
+
+        # Errors resolving refs/heads/main fail loudly instead of silently skipping.
+        for env in (
+            {"MOCK_MAIN_SHA": "not-a-sha"},
+            {
+                "MOCK_GH_FAILURES": json.dumps(
+                    [{"match": "git/ref/heads/main", "status": 500}] * 3
+                )
+            },
+        ):
+            (self.root / "github-env").write_text("")
+            self.publish_main(
+                expected=1,
+                GITHUB_EVENT_NAME="push",
+                GITHUB_REF="refs/heads/main",
+                **env,
+            )
+            assert "RELEASE_SKIPPED=true" not in (self.root / "github-env").read_text().splitlines()
+            assert self.state()["releases"] == previous
+
+        # A push on main whose commit is still the tip publishes normally, and
+        # the paired auto-release step still creates and publishes the release
+        # channel even if a newer push (such as docs-only) lands during signing.
+        (self.root / "github-env").write_text("")
+        self.publish_main(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            MOCK_MAIN_SHA=SHA,
+        )
+        assert "RELEASE_SKIPPED=true" not in (self.root / "github-env").read_text().splitlines()
+        assert json.loads(self.state()["releases"]["river-pilot/main"]["body"])["build_id"] == BUILD_ID
+
+        (self.root / "github-env").write_text("")
+        assert TAG not in self.state()["releases"]
+        self.publish_auto_release(MOCK_MAIN_SHA=newer)
+        assert "RELEASE_SKIPPED=true" not in (self.root / "github-env").read_text().splitlines()
+        assert not self.state()["releases"][TAG]["draft"]
+        assert json.loads(self.state()["releases"]["river-pilot/latest"]["body"])["build_id"] == BUILD_ID
+
+        # A release-* tag push is unchanged even when main has moved ahead.
+        state = self.state()
+        del state["releases"][TAG]
+        self.save(state)
+        self.run_script(
+            "scripts/release.sh",
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/tags/release-2026.11",
+            MOCK_MAIN_SHA=newer,
+        )
+        assert not self.state()["releases"][TAG]["draft"]
+
+        # Retrying an already-published release after main advances still recovers
+        # RELEASE_CHECKSUMS so provenance attestation can complete.
+        (self.root / "github-env").write_text("")
+        calls_before = len(self.state()["calls"])
+        self.publish_main(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            MOCK_MAIN_SHA=newer,
+            APP="",
+            TAURI_SIGNING_PRIVATE_KEY="",
+        )
+        env_lines = dict(
+            line.split("=", 1)
+            for line in (self.root / "github-env").read_text().splitlines()
+            if "=" in line
+        )
+        assert env_lines.get("RELEASE_SKIPPED") != "true"
+        assert Path(env_lines["RELEASE_CHECKSUMS"]).is_file()
+        assert not any(
+            "POST" in call for call in self.state()["calls"][calls_before:]
         )
 
     def test_main_older_rerun_skips_before_signing_or_remote_writes(self):
@@ -1323,11 +1501,14 @@ class DistributionTests(unittest.TestCase):
             f"from pathlib import Path\n"
             f"if 'tauri' in sys.argv:\n"
             f"    cfg = json.loads(sys.argv[sys.argv.index('--config') + 1])\n"
+            f"    assert 'resources' not in cfg.get('bundle', {{}}), f'macOS app must not bundle daemon resources: {{cfg}}'\n"
+            f"    assert os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL') == 's', os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL')\n"
             f"    app = Path({str(target_dir)!r}) / 'release' / 'bundle' / 'macos' / 'River Pilot.app'\n"
             f"    shutil.rmtree(app, ignore_errors=True)\n"
             f"    (app / 'Contents' / 'MacOS').mkdir(parents=True)\n"
             f"    (app / 'Contents' / 'Resources').mkdir(parents=True)\n"
-            f"    shutil.copytree({str(linux_dir / 'daemon')!r}, app / 'Contents' / 'Resources' / 'daemon')\n"
+            f"    if os.environ.get('STUB_BUNDLED_DAEMON') == '1':\n"
+            f"        shutil.copytree({str(linux_dir / 'daemon')!r}, app / 'Contents' / 'Resources' / 'daemon')\n"
             f"    embedded = os.environ.get('STUB_EMBED_VERSION', cfg['version'])\n"
             f"    exe = app / 'Contents' / 'MacOS' / 'river-pilot'\n"
             f"    exe.write_bytes(f'THIRD-PARTY SOFTWARE IN THIS BUILD {{embedded}}'.encode())\n"
@@ -1371,6 +1552,18 @@ class DistributionTests(unittest.TestCase):
         resources = out_dir / "River Pilot.app" / "Contents" / "Resources"
         assert (resources / "Assets.car").read_bytes() == b"native icon catalog"
         assert (resources / plist["CFBundleIconFile"]).read_bytes() == b"icns"
+        assert not (resources / "daemon").exists(), "macOS app bundle must not embed Linux daemons"
+
+        # A stray bundled daemon directory must be refused.
+        bundled_daemon = subprocess.run(
+            ["bash", str(repo / "scripts" / "build-macos-app.sh"), "--linux-assets", str(linux_dir), str(out_dir)],
+            env={**base_env, "STUB_BUNDLED_DAEMON": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bundled_daemon.returncode != 0
+        assert "must not bundle remote Linux daemons" in bundled_daemon.stderr
 
         # Channel/version mismatch in env must be refused.
         bad_env = subprocess.run(
@@ -1461,6 +1654,40 @@ class DistributionTests(unittest.TestCase):
         self.run_script("scripts/release.sh", APP="")
         assert self.asset_bytes("River-Pilot.app.tar.gz") == archive
         assert not self.state()["releases"][TAG]["draft"]
+
+    def test_windows_signing_refuses_unsigned_files_fresh_or_left_in_a_draft(self):
+        self.add_windows_desktop()
+        fresh = self.run_script("scripts/release.sh", expected=1, WINDOWS_SIGNING="true")
+        # A retry that built no Windows files finds the first attempt's in the draft.
+        self.env.pop("WINDOWS_ASSETS")
+        retry = self.run_script("scripts/release.sh", expected=1, WINDOWS_SIGNING="true")
+        for result in (fresh, retry):
+            for name in ("-setup.exe", ".msi", ".zip", ".tar.gz: River Pilot/river-pilot.exe"):
+                assert f"River-Pilot-windows-x86_64{name}" in result.stderr
+        assert self.state()["releases"][TAG]["draft"]
+        assert "river-pilot/latest" not in self.state()["releases"]
+
+    def test_windows_signing_refuses_to_promote_an_unsigned_public_release(self):
+        self.seed_channel()
+        channel = self.state()["releases"]["river-pilot/latest"]["body"]
+        self.add_windows_desktop()
+        self.run_script("scripts/release.sh", expected=1, FAIL_PROMOTION="1")
+        assert not self.state()["releases"][TAG]["draft"]
+        # Even when the retry brings a signed build: the public files stay as they are.
+        self.add_windows_desktop(signed=True)
+        refused = self.run_script("scripts/release.sh", expected=1, WINDOWS_SIGNING="true")
+        assert "switch Windows signing off first" in refused.stderr
+        assert self.state()["releases"]["river-pilot/latest"]["body"] == channel
+        # Switched off, a rollback to such a build goes through.
+        self.run_script("scripts/release.sh")
+        promoted = json.loads(self.state()["releases"]["river-pilot/latest"]["body"])
+        assert promoted["build_id"] == BUILD_ID
+
+    def test_windows_signing_publishes_signed_files(self):
+        self.add_windows_desktop(signed=True)
+        self.run_script("scripts/release.sh", WINDOWS_SIGNING="true")
+        assert not self.state()["releases"][TAG]["draft"]
+        assert "windows-x86_64" in json.loads(self.asset_bytes("latest.json"))["platforms"]
 
     def test_publish_can_deliberately_promote_an_older_commit(self):
         self.seed_channel("991231-ffffffff")
@@ -1641,7 +1868,9 @@ class DistributionTests(unittest.TestCase):
         ) as archive:
             archive.add(bundle, arcname="River Pilot")
 
-    def add_windows_desktop(self):
+    def add_windows_desktop(self, *, signed=False):
+        program = windows_program(signed=signed)
+        installer_signature = "\x05DigitalSignature".encode("utf-16-le") if signed else b""
         windows_assets = self.root / "windows"
         if windows_assets.exists():
             shutil.rmtree(windows_assets)
@@ -1650,17 +1879,17 @@ class DistributionTests(unittest.TestCase):
         if bundle.exists():
             shutil.rmtree(bundle)
         bundle.mkdir(parents=True)
-        (bundle / "river-pilot.exe").write_bytes(b"windows app executable")
+        (bundle / "river-pilot.exe").write_bytes(program)
         with tarfile.open(
             windows_assets / "River-Pilot-windows-x86_64.tar.gz", "w:gz"
         ) as archive:
             archive.add(bundle, arcname="River Pilot")
-        for name in (
-            "River-Pilot-windows-x86_64-setup.exe",
-            "River-Pilot-windows-x86_64.msi",
-            "River-Pilot-windows-x86_64.zip",
-        ):
-            (windows_assets / name).write_bytes(f"windows asset {name}".encode())
+        (windows_assets / "River-Pilot-windows-x86_64-setup.exe").write_bytes(program)
+        (windows_assets / "River-Pilot-windows-x86_64.msi").write_bytes(
+            b"windows asset msi" + installer_signature
+        )
+        with zipfile.ZipFile(windows_assets / "River-Pilot-windows-x86_64.zip", "w") as archive:
+            archive.writestr("River Pilot/river-pilot.exe", program)
         self.env["WINDOWS_ASSETS"] = str(windows_assets)
 
     def add_all_desktops(self):

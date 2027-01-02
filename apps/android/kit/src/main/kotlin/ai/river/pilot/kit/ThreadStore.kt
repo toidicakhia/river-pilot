@@ -80,6 +80,9 @@ data class HostState(
     internal val hasLiveSnapshot: Boolean get() = online && !reconnecting && !hubCopy && syncGeneration > 0 && snapshot != null
     val hasCurrentSnapshot: Boolean get() = hasLiveSnapshot && !syncing && error == null
 
+    /** The host said over this connection that it can read the steps of a summed-up run. */
+    val readsWork: Boolean get() = turns && hasLiveSnapshot
+
     /**
      * Whether the host sent thread `id`'s row. A thread known only by its retired title has a row
      * made up here, with no model, effort or context window: nothing to change its settings from.
@@ -3055,6 +3058,42 @@ class ThreadStore(
     /** The individual steps represented by a folded work row. */
     suspend fun workItems(key: ThreadKey, run: Item): List<Item> = reader.workItems(key, run)
 
+    private data class SummedWork(val key: ThreadKey, val id: String, val through: Long?)
+
+    /** What recent runs did, so a row that scrolls back does not read its steps again. */
+    private val workLines =
+        object : LinkedHashMap<SummedWork, WorkLine>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: Map.Entry<SummedWork, WorkLine>) = size > WORK_LINES
+        }
+
+    private fun summed(key: ThreadKey, items: List<Item>) =
+        SummedWork(key, items.first().id, items.last().let { it.work?.through ?: it.seq })
+
+    fun knownWorkLine(key: ThreadKey, items: List<Item>): WorkLine? =
+        synchronized(workLines) { workLines[summed(key, items)] }
+
+    /** Whether a run is short enough to read only to say in one line what it did. */
+    fun canReadWorkLine(items: List<Item>): Boolean = items.sumOf { it.work?.events ?: 0 } <= WORK_LINE_STEPS
+
+    /**
+     * What a finished run did, with the steps the host summed up read as headers. Null when the
+     * computer cannot say now, or when the run is too long to read for one line.
+     */
+    suspend fun readWorkLine(key: ThreadKey, items: List<Item>): WorkLine? {
+        if (!canReadWorkLine(items) || host(key.host)?.readsWork != true) return null
+        val line =
+            try {
+                val steps = items.flatMap { if (it.work == null) listOf(it) else workItems(key, it) }
+                withContext(work) { WorkLine.of(steps.distinctBy { it.id }) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return null
+            }
+        synchronized(workLines) { workLines[summed(key, items)] = line }
+        return line
+    }
+
     /**
      * A turns header truncates nested strings, while `body` only returns the agent-facing text.
      * Read the page ending at this exact seq only when the reader opens a clipped answer.
@@ -3367,6 +3406,12 @@ class ThreadStore(
             is RelayError.ConnectionLost -> "connection lost"
             else -> e.message ?: "did not confirm"
         }
+
+        /** The longest run whose steps are read only to say in one line what it did. */
+        private const val WORK_LINE_STEPS = 120
+
+        /** How many of those lines are kept. */
+        private const val WORK_LINES = 200
 
         /** The longest text read without being asked: a longer one stays cut until the reader asks for it. */
         const val AUTO_TEXT_BYTES = 256L * 1024

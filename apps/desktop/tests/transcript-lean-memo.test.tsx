@@ -613,6 +613,74 @@ describe('Transcript row memoization & lazy tool output', () => {
     expect(watchRow.textContent).toContain('"state":"OPEN"');
   });
 
+  it('handles both lean and full inline tool items returned by transcript_range in rows mode', async () => {
+    const loader = vi.fn(async (_threadId: string, itemId: string) => `lazy:${itemId}`);
+    const leanItem = makeItem('range-lean', 'tool', {
+      seq: 2,
+      text: '',
+      tool: { name: 'read_thread', arguments: {}, outputBytes: 15 },
+    });
+    const inlineItem = makeItem('range-inline', 'tool', {
+      seq: 3,
+      text: 'read_thread {}\nfull from older daemon',
+      tool: { name: 'read_thread', arguments: {}, output: 'full from older daemon' },
+    });
+    const items: Item[] = [
+      makeItem('u1', 'user', { seq: 1, text: 'Inspect' }),
+      leanItem,
+      inlineItem,
+      makeItem('a1', 'assistant', { seq: 4, text: 'Done' }),
+    ];
+
+    await act(async () => {
+      root.render(
+        <ToolOutputLoader.Provider value={loader}>
+          <Transcript
+            cwd="/repo"
+            threadId="thread-1"
+            status="idle"
+            items={items}
+            openDocument={vi.fn()}
+            fail={vi.fn()}
+            fork={vi.fn()}
+          />
+        </ToolOutputLoader.Provider>,
+      );
+    });
+
+    const spanDetails = container.querySelector<HTMLDetailsElement>('.collapsed-updates')!;
+    await act(async () => {
+      spanDetails.open = true;
+      spanDetails.dispatchEvent(new Event('toggle'));
+    });
+
+    // Lean item from a new daemon has no output `<pre>` until expanded, then fetches on demand.
+    const leanRow = container.querySelector<HTMLDetailsElement>(
+      'details.tool-line[data-call-id="range-lean"]',
+    )!;
+    expect(leanRow.querySelector('.trace-field pre')).toBeNull();
+    expect(loader).not.toHaveBeenCalled();
+
+    // Full inline item from an older daemon ignoring `lean` renders directly with zero fetches.
+    const inlineRow = container.querySelector<HTMLDetailsElement>(
+      'details.tool-line[data-call-id="range-inline"]',
+    )!;
+    await act(async () => {
+      inlineRow.open = true;
+      inlineRow.dispatchEvent(new Event('toggle'));
+    });
+    expect(inlineRow.textContent).toContain('full from older daemon');
+    expect(loader).not.toHaveBeenCalled();
+
+    // Expanding the lean item loads its output on demand.
+    await act(async () => {
+      leanRow.open = true;
+      leanRow.dispatchEvent(new Event('toggle'));
+    });
+    expect(loader).toHaveBeenCalledWith('thread-1', 'range-lean');
+    expect(leanRow.textContent).toContain('lazy:range-lean');
+  });
+
   it('does not repopulate tool output cache when cleared while a fetch is pending', async () => {
     const leanItem = makeItem('tool-pending', 'tool', {
       seq: 1,

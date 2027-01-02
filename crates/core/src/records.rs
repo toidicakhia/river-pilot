@@ -2918,7 +2918,10 @@ impl Store {
                 &self.conn,
                 &format!("SELECT body FROM artifacts WHERE id=?1 AND {LIVE_ARTIFACT_PREDICATE}"),
                 [lower],
-            );
+            )?
+            .into_iter()
+            .map(|item| self.restore_brief_html(item))
+            .collect();
         }
         let pattern = format!("{}%", id.to_ascii_lowercase());
         rows(
@@ -3117,7 +3120,11 @@ impl Store {
         if self.thread(&thread.id).is_ok() {
             bail!("This thread already exists; restore into a separate data directory");
         }
-        self.insert_manifest(&archive, thread, gate)
+        if self.conn.is_autocommit() && (thread.no_trace || thread.privacy_locked) {
+            self.with_durable_commit(|store| store.insert_manifest(&archive, thread, gate))
+        } else {
+            self.insert_manifest(&archive, thread, gate)
+        }
     }
 
     /// Takes a thread in from another host's manifest, atomically: on any
@@ -3138,9 +3145,19 @@ impl Store {
     ) -> Result<(Import, crate::model::Thread)> {
         let incoming = archived_thread(archive, &self.host)?;
         crate::modules::require_recognized_flags_for_host(&self.host, &incoming.flags)?;
-        self.atomically("import_thread", |store| {
-            store.import_thread_unatomic(archive, from_host, from_name, gate)
-        })
+        let needs_durable_lock = self.conn.is_autocommit()
+            && (incoming.no_trace || incoming.privacy_locked)
+            && !self.is_no_trace(&incoming.id)?;
+        let run = |store: &mut Self| {
+            store.atomically("import_thread", |store| {
+                store.import_thread_unatomic(archive, from_host, from_name, gate)
+            })
+        };
+        if needs_durable_lock {
+            self.with_durable_commit(run)
+        } else {
+            run(self)
+        }
     }
 
     /// The local copy of `archive`'s thread when it already holds the
@@ -3172,6 +3189,8 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<String>>>()?,
         );
         let holds = incoming_ids.len() <= local_ids.len()
+            && (!incoming.no_trace || local.no_trace)
+            && (!incoming.privacy_locked || local.privacy_locked)
             && incoming_ids
                 .iter()
                 .zip(&local_ids)
@@ -3231,6 +3250,12 @@ impl Store {
             let flags_changed = local.flags != incoming.flags;
             let mut thread = incoming;
             thread.moved_to = None;
+            if local.no_trace || local.privacy_locked || self.is_no_trace(&local.id)? {
+                thread.no_trace = true;
+            }
+            if local.privacy_locked {
+                thread.privacy_locked = true;
+            }
             // Materialize any dependent forks before replacing `thread.id`,
             // since `insert_manifest` assigns fresh item sequences that would
             // invalidate existing `fork_inheritance.inherited_before` cutoffs.
@@ -3265,6 +3290,19 @@ impl Store {
             return Ok((Import::Replaced, thread));
         }
         if common == incoming_ids.len() {
+            if (incoming.no_trace && !local.no_trace)
+                || (incoming.privacy_locked && !local.privacy_locked)
+            {
+                let mut updated = local;
+                if incoming.no_trace {
+                    updated.no_trace = true;
+                }
+                if incoming.privacy_locked {
+                    updated.privacy_locked = true;
+                }
+                self.save_thread(&updated)?;
+                return Ok((Import::Unchanged, updated));
+            }
             return Ok((Import::Unchanged, local));
         }
         let boundary = common
@@ -3414,6 +3452,9 @@ impl Store {
             "INSERT INTO threads VALUES(?1,?2)",
             params![thread.id, serde_json::to_string(&thread)?],
         )?;
+        if thread.no_trace || thread.privacy_locked {
+            crate::store::lock_thread_trace_conn(&tx, &thread.id)?;
+        }
         if !thread.flags.is_empty() {
             crate::delegation::relog_owned_requests_for_flag_change(&tx, &thread.id, &self.host)?;
         }
@@ -4076,6 +4117,10 @@ impl Store {
                 }));
         }
         let thread_row = self.thread(id)?;
+        let effective_no_trace = thread_row.no_trace || self.is_no_trace(id)?;
+        if effective_no_trace && let Some(thread) = details["thread"].as_object_mut() {
+            thread.insert("noTrace".into(), json!(true));
+        }
         let warp_row = thread_row
             .warp
             .as_deref()
@@ -4084,7 +4129,9 @@ impl Store {
             || warp_row
                 .as_ref()
                 .is_some_and(|w| !w.standing_orders_str().is_empty());
-        let schema_version = if has_standing_orders {
+        let schema_version = if effective_no_trace {
+            7
+        } else if has_standing_orders {
             6
         } else if thread_row.flags.is_empty() {
             4
@@ -4175,6 +4222,9 @@ impl Store {
         )?;
         if has_flags {
             fingerprint.push_str("|archiveSchema=5");
+        }
+        if self.is_no_trace(id)? {
+            fingerprint.push_str("|archiveSchema=7");
         }
         Ok(hex::encode(Sha256::digest(fingerprint.as_bytes())))
     }
@@ -5312,8 +5362,8 @@ pub enum Import {
 
 fn archived_thread(archive: &Value, host: &str) -> Result<crate::model::Thread> {
     let schema_version = archive["schemaVersion"].as_u64();
-    if !matches!(schema_version, Some(4..=6)) {
-        bail!("Unsupported archive schema; expected version 4, 5, or 6");
+    if !matches!(schema_version, Some(4..=7)) {
+        bail!("Unsupported archive schema; expected version 4, 5, 6, or 7");
     }
     let thread: crate::model::Thread = serde_json::from_value(archive["details"]["thread"].clone())
         .context("decoding archived thread")?;
@@ -5322,6 +5372,9 @@ fn archived_thread(archive: &Value, host: &str) -> Result<crate::model::Thread> 
     }
     if matches!(schema_version, Some(4 | 5)) && !thread.standing_orders.is_empty() {
         bail!("Thread archives with standing orders require schemaVersion 6");
+    }
+    if matches!(schema_version, Some(4..=6)) && thread.no_trace {
+        bail!("No-trace thread archives require schemaVersion 7");
     }
     crate::modules::require_recognized_flags_for_host(host, &thread.flags)?;
     Uuid::parse_str(&thread.id).context("archived thread id")?;

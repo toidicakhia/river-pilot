@@ -102,30 +102,22 @@ class ModelCatalogLayoutTest {
         val sections =
             list.sections("openai/gpt-5.4", pinnedIds = listOf("missing", "openai/gpt-5.5"))
         assertEquals(
-            listOf(
-                "pinned",
-                "provider:anthropic",
-                "provider:openai",
-                "provider:meta",
-                ModelSection.OLDER,
-            ),
+            listOf("provider:anthropic", "provider:openai", "provider:meta", ModelSection.OLDER),
             sections.map { it.id },
-            "pinned leads, then the host's provider order, then superseded versions",
+            "the host's provider order, then superseded versions",
         )
-        assertEquals(listOf("openai/gpt-5.5"), ids(sections[0]))
-        assertTrue(sections[0].rows.single().pinned)
-        assertEquals("OpenAI", sections[0].rows.single().source)
-        assertEquals(listOf("anthropic/claude-opus-4-6"), ids(sections[1]))
+        assertEquals(listOf("anthropic/claude-opus-4-6"), ids(sections[0]))
         assertEquals(
-            listOf("openai/gpt-5.4"),
-            ids(sections[2]),
-            "the current model is never put away",
+            listOf("openai/gpt-5.5", "openai/gpt-5.4"),
+            ids(sections[1]),
+            "a pin stays with its provider, and the current model is never put away",
         )
+        assertEquals(listOf(true, false), sections[1].rows.map { it.pinned })
         // Sizes are different models, not versions of one.
-        assertEquals(setOf("meta/llama-3.1-70b", "meta/llama-3.1-8b"), ids(sections[3]).toSet())
+        assertEquals(setOf("meta/llama-3.1-70b", "meta/llama-3.1-8b"), ids(sections[2]).toSet())
         assertEquals(
             setOf("anthropic/claude-opus-4-5", "openai/gpt-5.5-20260301"),
-            ids(sections[4]).toSet(),
+            ids(sections[3]).toSet(),
         )
         assertEquals(list.models.size, sections.sumOf { it.rows.size }, "each model shows once")
     }
@@ -147,6 +139,26 @@ class ModelCatalogLayoutTest {
         val many = listOf("h", "g", "f", "e", "d")
         assertEquals(many + "c", quick("c", many), "every pin shows, and so does the current model")
         assertEquals(listOf("local", "a", "b", "c"), quick("local"), "the catalog may not list it")
+    }
+
+    @Test
+    fun theFirstPageHasNoEmptySectionAndCallsOnlyUsedModelsRecent() {
+        val list = ModelList(('a'..'h').map { ModelOption("$it", "openai") }, defaultModel = "a")
+        fun quick(pinned: List<String>, recent: List<String>) =
+            list.quickSections("a", pinned, recent).map { section ->
+                section.id to section.rows.joinToString("") { it.option.id }
+            }
+        val used = listOf("a", "d", "e", "f")
+        assertEquals(listOf("pinned" to "hg", "recent" to "ad"), quick(listOf("h", "g"), used))
+        assertEquals(listOf("recent" to "adef"), quick(emptyList(), used))
+        assertEquals(
+            listOf("pinned" to "hg", "suggested" to "ab"),
+            quick(listOf("h", "g"), emptyList()),
+        )
+        assertEquals(listOf("suggested" to "abcd"), quick(emptyList(), emptyList()))
+        val many = listOf("h", "g", "f", "e")
+        assertEquals(listOf("pinned" to "hgfe", "recent" to "a"), quick(many, emptyList()))
+        assertEquals(listOf("pinned" to "agfe"), quick(listOf("a", "g", "f", "e"), used))
     }
 
     @Test
@@ -491,8 +503,8 @@ class ModelCatalogLayoutTest {
 
         val sections = list.sections("", pinnedIds = listOf("hosted-responses/gpt-5.5"))
         assertEquals(
-            listOf("hosted-responses/gpt-5.5", "hosted-chat/gpt-5.5"),
-            sections.map { it.rows.single().rawId },
+            setOf("hosted-responses/gpt-5.5", "hosted-chat/gpt-5.5"),
+            sections.flatMap { it.rows }.map { it.rawId }.toSet(),
         )
     }
 

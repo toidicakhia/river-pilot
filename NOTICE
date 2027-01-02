@@ -19,10 +19,13 @@ lists the licenses Rust dependencies may use.
 
 The Android app's New message and Threads icons
 (apps/android/app/src/main/res/drawable/ic_new_message.xml and
-ic_threads.xml) are Lucide's `square-pen` and `messages-square`
-(https://lucide.dev), Copyright (c) 2026 Lucide Icons and Contributors,
-licensed under the ISC License; the app carries Lucide's license as
-assets/licenses/lucide.txt.
+ic_threads.xml) are Lucide's `square-pen` and `messages-square`, and the
+icons of a thread's work and of the model sheet (ic_step_*.xml and
+ic_model_*.xml beside them) are Lucide's too (https://lucide.dev),
+Copyright (c) 2026 Lucide Icons and Contributors, licensed under the ISC
+License. Those Lucide derived from Feather are also Copyright (c)
+2013-present Cole Bemis, licensed under the MIT License. The app carries
+both licenses, and the list of those icons, as assets/licenses/lucide.txt.
 
 The iOS simulator support in crates/core/src/simulator includes code
 ported from idb (https://github.com/facebook/idb), Copyright (c) Meta

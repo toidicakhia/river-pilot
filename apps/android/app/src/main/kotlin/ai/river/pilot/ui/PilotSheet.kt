@@ -42,6 +42,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -62,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.isActive
 
 // Nested sheets live in separate windows. Keep the root pairing prompt above all of them.
 internal val LocalSheetCount = staticCompositionLocalOf<MutableIntState?> { null }
@@ -77,6 +80,8 @@ internal fun PilotSheet(
     fillViewport: Boolean = false,
     containerColor: Color = RiverPilotPalette.colors.canvas,
     edgeToEdge: Boolean = false,
+    /** Slides the sheet away, then calls [onDismiss], as a tap outside it does. */
+    closing: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     LocalSheetCount.current?.let { count ->
@@ -94,6 +99,16 @@ internal fun PilotSheet(
         if (medium) setOf(SheetValue.Hidden, SheetValue.PartiallyExpanded, SheetValue.Expanded)
         else setOf(SheetValue.Hidden, SheetValue.Expanded)
     val state = rememberPilotSheetState(states)
+    val dismiss by rememberUpdatedState(onDismiss)
+    if (closing)
+        LaunchedEffect(state) {
+            try {
+                state.hide()
+            } finally {
+                // A finger on the sheet cancels the slide, not the closing.
+                if (isActive) dismiss()
+            }
+        }
     ModalBottomSheet(
         onDismissRequest = { if (!locked) onDismiss() },
         sheetState = state,

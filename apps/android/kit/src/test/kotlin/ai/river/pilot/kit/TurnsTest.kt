@@ -15,6 +15,7 @@ import kotlinx.serialization.json.putJsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -433,6 +434,87 @@ class TurnsTest {
             host.texts["t1"] = "0123456789"
             assertEquals("0123456789", harness.store.body(ship, "t1", BodyPart.Output).text)
             assertEquals("output", harness.socket.calls("body").single().args()["part"]?.jsonPrimitive?.content)
+        }
+
+    @Test
+    fun aFinishedRunIsReadOnceToSayWhatItDid() =
+        runTest {
+            var reads = 0
+            val host =
+                FoldedHost(
+                    snapshot = idle(),
+                    rows = {
+                        FoldedHost.turns(null, FoldedHost.row(FoldedHost.said("a9", "assistant", 10, "Done")), FoldedHost.row(FoldedHost.work("t1", 2, 4)))
+                    },
+                )
+            val harness = Harness(this, responder = host)
+            val run = listOf(open(harness, this).items.first())
+            host.headers = { args ->
+                if (args.long("from") == 2L) reads++
+                FoldedHost.items(null, FoldedHost.call("t1", 2), FoldedHost.call("t1b", 3), FoldedHost.call("t1c", 4))
+            }
+            assertNull(harness.store.knownWorkLine(ship, run))
+            host.failing = setOf("items")
+            assertNull(harness.store.readWorkLine(ship, run), "a computer that cannot answer leaves the count")
+            host.failing = emptySet()
+
+            val line = checkNotNull(harness.store.readWorkLine(ship, run))
+            assertEquals(WorkStep.Command, line.step)
+            assertTrue(line.title.endsWith("and 2 more steps"), line.title)
+            assertEquals(line, harness.store.knownWorkLine(ship, run))
+            assertEquals(1, reads)
+        }
+
+    @Test
+    fun aRunIsReadOnlyOverAConnectionWhoseHostSaidItCan() =
+        runTest {
+            val host =
+                FoldedHost(
+                    snapshot = idle(),
+                    rows = {
+                        FoldedHost.turns(null, FoldedHost.row(FoldedHost.said("a9", "assistant", 10, "Done")), FoldedHost.row(FoldedHost.work("t1", 2, 4)))
+                    },
+                )
+            val harness = Harness(this, responder = host)
+            val run = listOf(open(harness, this).items.first())
+            assertTrue(harness.mac().readsWork)
+
+            // The rows stay on screen while the computer is away, and its snapshot is not here yet.
+            host.failing = setOf("snapshot")
+            harness.socket.drop()
+            runCurrent()
+            assertFalse(harness.mac().readsWork)
+            val before = harness.socket.calls("items").size
+            assertNull(harness.store.readWorkLine(ship, run))
+            assertEquals(before, harness.socket.calls("items").size)
+        }
+
+    @Test
+    fun aHostFromBeforeTurnsIsNotAskedWhatARunDid() =
+        runTest {
+            val harness = Harness(this)
+            open(harness, this)
+            assertFalse(harness.mac().readsWork)
+            val run = Item(id = "w", threadId = Fixtures.SHIP, kind = ItemKind.Tool, state = ItemState.Complete, text = "", seq = 2, work = WorkSummary(through = 4, events = 3))
+            assertNull(harness.store.readWorkLine(ship, listOf(run)))
+            assertTrue(harness.socket.calls("items").isEmpty())
+        }
+
+    @Test
+    fun aRunTooLongForOneLineIsNotRead() =
+        runTest {
+            val host =
+                FoldedHost(
+                    snapshot = idle(),
+                    rows = {
+                        FoldedHost.turns(null, FoldedHost.row(FoldedHost.said("a9", "assistant", 900, "Done")), FoldedHost.row(FoldedHost.work("t1", 2, 700)))
+                    },
+                )
+            val harness = Harness(this, responder = host)
+            val run = listOf(open(harness, this).items.first())
+            val before = harness.socket.calls("items").size
+            assertNull(harness.store.readWorkLine(ship, run))
+            assertEquals(before, harness.socket.calls("items").size)
         }
 
     @Test

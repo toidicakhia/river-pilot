@@ -25,17 +25,26 @@ import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.TranscriptEntry
+import ai.river.pilot.kit.TurnReading
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.WorkSummary
 import android.app.Application
 import android.content.ClipboardManager
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -43,8 +52,10 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -725,5 +736,183 @@ class ParityFixesTest {
                 .getOrDefault(false)
         }
         assertEquals("step-14", model.store.workDetailAnchor(key, entry.id))
+    }
+
+    private fun summedRun(seq: Long, events: Int = 6) =
+        TurnReading.WorkActivity(
+            listOf(
+                Item(
+                    id = "sum-$seq",
+                    threadId = "t1",
+                    kind = ItemKind.Reasoning,
+                    state = ItemState.Complete,
+                    text = "",
+                    seq = seq,
+                    work = WorkSummary(through = seq + events - 1, events = events),
+                )
+            )
+        )
+
+    /** Makes a change with the clock stopped, and draws it. */
+    private fun show(change: () -> Unit) {
+        compose.runOnUiThread {
+            change()
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        }
+        repeat(3) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+        }
+    }
+
+    @Test
+    fun anOlderRunsLineWaitsOnlyAsTheThreadOpensAndNeverGoesBlankAgain() {
+        val summed = summedRun(10)
+        fun lines(readable: Boolean = true) = WorkLines({ null }, { readable }, { null })
+        val opening = lines()
+        val scrolled = lines().apply { this.opening = false }
+        val long = lines(readable = false)
+        var online by mutableStateOf(true)
+        lateinit var shown: List<ShownWorkLine>
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            shown =
+                listOf(opening, scrolled, long).map { it.shown(summed, running = false, online = online) } +
+                    opening.shown(summed, running = false, online = false)
+        }
+        assertEquals(listOf(false, true, true, true), shown.map { it.ready })
+        assertTrue(shown.all { it.line == summed.line })
+        for (now in listOf(false, true)) {
+            show { online = now }
+            assertTrue(shown.first().ready)
+        }
+    }
+
+    @Test
+    fun aJumpPastWhatWasReadAheadLandsOnCountsAndNotOnBlankRows() {
+        val rows = List(200) { summedRun(it * 10L) }
+        val lines = WorkLines({ null }, { true }, { kotlinx.coroutines.awaitCancellation() })
+        val shown = HashMap<Int, Boolean>()
+        lateinit var list: androidx.compose.foundation.lazy.LazyListState
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            list = androidx.compose.foundation.lazy.rememberLazyListState()
+            lines.Follow(list, rows, lead = 0, readable = true)
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize(), list) {
+                items(rows.size) { index ->
+                    val line = lines.shown(rows[index], running = false, online = true)
+                    androidx.compose.runtime.SideEffect { shown[index] = line.ready }
+                    Box(Modifier.fillMaxWidth().height(60.dp))
+                }
+            }
+        }
+        repeat(2) { compose.mainClock.advanceTimeByFrame() }
+        assertFalse("the first screen waits for its words", shown.getValue(0))
+        compose.mainClock.advanceTimeBy(WorkLines.OPENING_MILLIS + 100)
+        assertTrue(shown.getValue(0))
+        show { list.requestScrollToItem(150) }
+        assertTrue(shown.getValue(150))
+    }
+
+    @Test
+    fun aRunStillGoingShowsItsStepWithoutBeingSummedUp() {
+        val running = summedRun(10)
+        lateinit var shown: ShownWorkLine
+        compose.setContent {
+            shown = WorkLines({ null }, { true }, { null }).shown(running, running = true, online = true)
+        }
+        compose.runOnIdle { assertEquals(ShownWorkLine(running.now, true), shown) }
+    }
+
+    @Test
+    fun runsAreReadNearestTheScreenFirstAFewAtATimeAndNoFartherThanTheReachAhead() =
+        kotlinx.coroutines.test.runTest {
+            val rows = (0 until 100).map { summedRun(it * 10L).takeIf { _ -> it % 2 == 0 } }
+            val started = mutableListOf<Int>()
+            var atOnce = 0
+            var most = 0
+            val lines =
+                WorkLines({ null }, { true }) { items ->
+                    started += (items.first().seq!! / 10).toInt()
+                    most = maxOf(most, ++atOnce)
+                    kotlinx.coroutines.delay(100)
+                    atOnce--
+                    ai.river.pilot.kit.WorkLine.of(items)
+                }
+            lines.rows = rows
+            var visible by mutableStateOf(50..55)
+            val reading = launch { lines.readAround { visible } }
+            fun settle() {
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                testScheduler.advanceUntilIdle()
+            }
+            settle()
+            assertEquals(listOf(50, 52, 54), started.take(3))
+            assertEquals(WorkLines.READERS, most)
+            assertEquals(50 - WorkLines.AHEAD, started.min())
+            assertTrue(started.max() <= 55 + WorkLines.AHEAD)
+            assertEquals(started.size, started.toSet().size)
+
+            // Scrolling on reads only what is new.
+            val before = started.size
+            visible = 40..45
+            settle()
+            assertEquals((20..28 step 2).toSet(), started.drop(before).toSet())
+            reading.cancel()
+        }
+
+    @Test
+    fun aRunThatCouldNotBeReadIsTriedAgainOnlyOverANewConnection() =
+        kotlinx.coroutines.test.runTest {
+            var reads = 0
+            val lines = WorkLines({ null }, { true }) { reads++; null }
+            lines.rows = listOf(summedRun(10))
+            repeat(2) { connection ->
+                val reading = launch { lines.readAround { 0..0 } }
+                testScheduler.advanceUntilIdle()
+                assertEquals(connection + 1, reads)
+                reading.cancel()
+                testScheduler.advanceUntilIdle()
+            }
+        }
+
+    @Test
+    fun anOpenedThoughtShowsAllItSaysAndReadsTheRestOfACutOne() {
+        val long = (1..60).joinToString("\n\n") { "Reason $it stands here." }
+        fun thought(id: String, text: String, bytes: Long? = null) =
+            WorkRow.Step(
+                Item(
+                    id = id,
+                    threadId = "t1",
+                    kind = ItemKind.Reasoning,
+                    state = ItemState.Complete,
+                    text = text,
+                    textBytes = bytes,
+                )
+            )
+        val rows = listOf(thought("whole", "**Weigh it up**\n\n$long\n\n"), thought("cut", "The start", 4096))
+        var reachable by mutableStateOf(false)
+        val expansion = WorkExpansion()
+        compose.setContent {
+            RiverPilotTheme {
+                InlineWorkContent(expansion, rows, rows.size, {}, {}, { _, _ -> }) {
+                    if (!reachable) error("offline")
+                    "The start and the **end**"
+                }
+            }
+        }
+        compose.onNodeWithTag("inline-reasoning-whole").assertTextContains("Weigh it up").performClick()
+        compose.onNodeWithText("Reason 60 stands here.").assertExists()
+        // Its heading is in the text now, so its row does not say it again.
+        compose.onAllNodesWithText("Weigh it up", substring = true).assertCountEquals(1)
+        compose.runOnIdle {
+            expansion.set("whole", false)
+            expansion.set("cut", true)
+        }
+        compose.onNodeWithTag("thought-body-cut").assertExists()
+        reachable = true
+        compose.onNodeWithText("Try again").performClick()
+        compose.onNodeWithText("The start and the end").assertExists()
+        compose.onNodeWithText("Try again").assertDoesNotExist()
     }
 }

@@ -13,8 +13,11 @@ import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.ToolKind
 import ai.river.pilot.kit.TranscriptEntry
 import ai.river.pilot.kit.TurnReading
+import ai.river.pilot.kit.WorkStep
 import ai.river.pilot.kit.canCancelTool
+import ai.river.pilot.kit.failedCommand
 import ai.river.pilot.kit.fields
+import ai.river.pilot.kit.heading
 import ai.river.pilot.kit.owner
 import ai.river.pilot.kit.threadTitle
 import ai.river.pilot.kit.title
@@ -22,12 +25,10 @@ import ai.river.pilot.kit.workPreviews
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -36,20 +37,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,12 +61,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -85,13 +72,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -99,134 +81,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-
-/** Keep the whole run in one lazy-list item. Only the header needs the elapsed-time clock. */
-@Composable
-internal fun WorkGroup(
-    id: String,
-    activity: TurnReading.WorkActivity,
-    running: Boolean,
-    expanded: Boolean,
-    toggle: () -> Unit,
-    openDetails: (String?) -> Unit,
-    content: @Composable (WorkExpansion) -> Unit,
-) {
-    val expansion = rememberSaveable(id, saver = WorkExpansion.saver) { WorkExpansion() }
-    val shape = RoundedCornerShape(12.dp)
-    Column(
-        Modifier.fillMaxWidth()
-            .clip(shape)
-            .background(ConversationColors.panel)
-            .border(0.5.dp, RiverPilotPalette.border.copy(alpha = 0.65f), shape)
-    ) {
-        WorkLine(id, activity, running, expanded, toggle) { openDetails(null) }
-        if (expanded) {
-            HorizontalDivider(
-                Modifier.padding(horizontal = 12.dp),
-                thickness = 0.5.dp,
-                color = RiverPilotPalette.border.copy(alpha = 0.45f),
-            )
-            val height = LocalWindowInfo.current.containerSize.height
-            var tall by remember(id, height) { mutableStateOf(false) }
-            Column(Modifier.onSizeChanged { tall = height > 0 && it.height > height * 0.6f }) {
-                content(expansion)
-            }
-            WorkPreviewDialog(expansion, openDetails)
-            if (tall) {
-                TextButton(
-                    onClick = toggle,
-                    modifier = Modifier.fillMaxWidth().testTag("collapse-$id"),
-                ) {
-                    Text(stringResource(R.string.chat_collapse_work))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun WorkLine(
-    id: String,
-    activity: TurnReading.WorkActivity,
-    running: Boolean,
-    expanded: Boolean,
-    toggle: () -> Unit,
-    openDetails: () -> Unit,
-) {
-    // Scope the 1s elapsed timer here so running work does not recompose the surrounding
-    // conversation.
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val fixed = LocalDisplayTime.current
-    val clock by
-        produceState(fixed ?: System.currentTimeMillis(), running, lifecycle, fixed) {
-            if (!running || fixed != null) return@produceState
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    value = System.currentTimeMillis()
-                    delay(1_000)
-                }
-            }
-        }
-    val now = fixed ?: clock
-    val summary = activity.summaryLabel(running, now)
-    val muted = RiverPilotPalette.muted
-    val state = stringResource(if (expanded) R.string.work_expanded else R.string.work_collapsed)
-    val action =
-        stringResource(if (expanded) R.string.chat_collapse_work else R.string.chat_show_work)
-    val dotColor =
-        if (running) RiverPilotPalette.unread else RiverPilotPalette.subtle.copy(alpha = 0.7f)
-    Row(
-        Modifier.fillMaxWidth()
-            .combinedClickable(
-                role = Role.Button,
-                onClickLabel = action,
-                onClick = toggle,
-                onLongClickLabel = stringResource(R.string.conversation_open_work),
-                onLongClick = openDetails,
-            )
-            .heightIn(min = 38.dp)
-            .padding(horizontal = 12.dp, vertical = 8.dp)
-            .testTag(id)
-            .semantics { stateDescription = "$state · $summary" },
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Spacer(Modifier.size(7.dp).background(dotColor, CircleShape))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (running) {
-                Text(
-                    activity.current,
-                    Modifier.testTag("work-current-$id"),
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = RiverPilotPalette.primaryText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                summary,
-                Modifier.testTag("work-summary-$id"),
-                style =
-                    MaterialTheme.typography.bodySmall.copy(
-                        fontFeatureSettings = "tnum",
-                        fontSize = 13.sp,
-                    ),
-                fontWeight = FontWeight.Medium,
-                color = muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Icon(
-            if (expanded) Icons.Filled.KeyboardArrowDown
-            else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-            null,
-            Modifier.size(19.dp),
-            tint = muted,
-        )
-    }
-}
 
 /** What the work details show for one run of work a `turns` row summed up. */
 private sealed interface RunDetails {
@@ -517,12 +371,14 @@ internal fun ToolDetail(
     step: Item,
     expansion: WorkExpansion? = null,
     initiallyExpanded: Boolean = false,
+    lone: Boolean = false,
 ) {
     ToolDetailContent(
         key,
         step,
         expansion,
         initiallyExpanded,
+        lone,
         cancel = { CancelCall(store, key, step.id) },
     ) { bytes, expanded, onRead ->
         RestOfPart(
@@ -566,12 +422,14 @@ private fun CancelCall(store: ThreadStore, key: ThreadKey, id: String) {
     }
 }
 
+/** `lone` is the only step of its line, which already names it, so only what it did shows. */
 @Composable
 internal fun ToolDetailContent(
     key: ThreadKey,
     step: Item,
     expansion: WorkExpansion? = null,
     initiallyExpanded: Boolean = false,
+    lone: Boolean = false,
     cancel: @Composable () -> Unit = {},
     readMore: @Composable (Long, Boolean, (String) -> Unit) -> Unit,
 ) {
@@ -584,32 +442,19 @@ internal fun ToolDetailContent(
         if (!inline)
             rememberSaveable(key.host, key.thread, item) { mutableStateOf(initiallyExpanded) }
         else null
-    // Paint the summary before composing the automatic diff. Explicit taps always win.
-    val autoOpen =
-        if (inline && initiallyExpanded && kind == ToolKind.Edit) {
-            var ready by remember(item) { mutableStateOf(false) }
-            LaunchedEffect(item) {
-                androidx.compose.runtime.withFrameNanos {}
-                ready = true
-            }
-            ready
-        } else initiallyExpanded
     val expanded =
-        expansion?.isOpen(item, autoOpen || (command && step.isToolInFlight))
-            ?: checkNotNull(sheet).value
-    val title =
+        lone ||
+            (expansion?.isOpen(item, command && step.isToolInFlight) ?: checkNotNull(sheet).value)
+    val heading =
         remember(tool.name, tool.arguments, step.state, inline) {
-            tool.title(step.isToolInFlight, preferCommand = !inline)
+            tool.heading(step.isToolInFlight, preferCommand = !inline)
         }
+    val title = heading.text
     val exit = tool.exitCode?.takeIf { command && !step.isToolInFlight }
-    val duration =
-        if (command && inline && !step.isToolInFlight)
-            remember(step.at, step.doneAt) { TurnReading.commandDuration(step.at, step.doneAt) }
-        else null
-    val failed = exit != null && exit != 0
+    val failed = if (inline) step.failedCommand else exit != null && exit != 0
     val state = stringResource(if (expanded) R.string.work_expanded else R.string.work_collapsed)
     val edit = inline && kind == ToolKind.Edit
-    val card = command || edit
+    val card = !inline && command
     val headerCut =
         expanded &&
             (tool.fromHeader || (tool.output == null && tool.outputBytes != null)) &&
@@ -621,35 +466,40 @@ internal fun ToolDetailContent(
                 if (headerCut) fields.map { it.copy(clipped = true) } else fields
             }
         else emptyList()
-    val singleEdit = previews.singleOrNull()?.takeIf { edit && it.label.isNotBlank() }
     val shape = RoundedCornerShape(8.dp)
-    val surface =
-        if (failed && !inline) MaterialTheme.colorScheme.errorContainer else ConversationColors.card
+    val surface = if (failed) MaterialTheme.colorScheme.errorContainer else ConversationColors.card
     Column(
         if (card)
             Modifier.fillMaxWidth()
                 .clip(shape)
                 .background(surface)
                 .border(0.5.dp, RiverPilotPalette.border, shape)
-        else Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        else Modifier.fillMaxWidth()
     ) {
-        val disclosure =
-            Modifier.testTag(if (inline) "inline-tool-$item" else "tool-disclosure-$item")
-                .clickable(
-                    role = Role.Button,
-                    onClick =
-                        foldClick(expanded) {
-                            if (expansion != null) expansion.set(item, !expanded)
-                            else checkNotNull(sheet).value = !expanded
-                        },
-                )
-                .heightIn(min = if (inline) 38.dp else RiverPilotMetrics.touchTarget)
-                .semantics { stateDescription = state }
-        if (singleEdit != null) {
-            ArgumentPreview(item, singleEdit, expansion, disclosure)
-            if (singleEdit.clipped && !headerCut) Note(stringResource(R.string.chat_work_preview))
-        } else
+        val open =
+            foldClick(expanded) {
+                if (expansion != null) expansion.set(item, !expanded)
+                else checkNotNull(sheet).value = !expanded
+            }
+        val body =
+            lone && (previews.isNotEmpty() || tool.output != null || tool.outputBytes != null)
+        if (inline && !body)
+            StepRow(
+                WorkStep.of(tool.name),
+                heading.did,
+                expanded,
+                open,
+                Modifier.testTag("inline-tool-$item"),
+                heading.subject,
+            ) {
+                if (command) CommandEnd(step, expanded, exit, failed)
+            }
+        else if (!inline) {
+            val disclosure =
+                Modifier.testTag("tool-disclosure-$item")
+                    .clickable(role = Role.Button, onClick = open)
+                    .heightIn(min = RiverPilotMetrics.touchTarget)
+                    .semantics { stateDescription = state }
             Row(
                 disclosure
                     .fillMaxWidth()
@@ -661,81 +511,45 @@ internal fun ToolDetailContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val tint =
-                    if (inline) RiverPilotPalette.muted
-                    else if (failed) MaterialTheme.colorScheme.onErrorContainer
+                    if (failed) MaterialTheme.colorScheme.onErrorContainer
                     else MaterialTheme.colorScheme.onSurfaceVariant
-                val drawable =
-                    when (kind) {
-                        ToolKind.PullRequest -> R.drawable.ic_pull_request
-                        ToolKind.Command ->
-                            if (command) R.drawable.ic_tool_terminal else R.drawable.ic_tool_web
-                        ToolKind.Read -> R.drawable.ic_tool_document
-                        ToolKind.Web -> R.drawable.ic_tool_web
-                        else -> null
-                    }
-                if (drawable != null) {
-                    Icon(
-                        painterResource(drawable),
-                        null,
-                        Modifier.size(if (command && inline) 17.dp else 20.dp),
-                        tint = tint,
-                    )
-                } else {
-                    val symbol =
-                        when (kind) {
-                            ToolKind.Edit -> Icons.Filled.Edit
-                            ToolKind.Search -> Icons.Filled.Search
-                            ToolKind.Delegate -> Icons.Filled.Share
-                            ToolKind.Plan -> Icons.AutoMirrored.Filled.List
-                            else -> Icons.Filled.Build
-                        }
-                    Icon(symbol, null, Modifier.size(20.dp), tint = tint)
-                }
+                StepIcon(WorkStep.of(tool.name), tint, 20.dp)
                 Text(
                     title,
                     modifier = Modifier.weight(1f),
-                    color = if (failed && !inline) tint else RiverPilotPalette.primaryText,
-                    style =
-                        if (inline) MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp)
-                        else MaterialTheme.typography.bodyMedium,
-                    maxLines = if (!inline && command) 2 else 1,
+                    color = if (failed) tint else RiverPilotPalette.primaryText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = if (command) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (inline && command && step.isToolInFlight) {
-                    CircularProgressIndicator(
-                        Modifier.size(12.dp),
-                        color = tint,
-                        strokeWidth = 1.5.dp,
-                    )
-                }
-                val meta =
-                    MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                if (duration != null && LocalDensity.current.fontScale <= 1.35f)
-                    Text(duration, style = meta, color = tint, maxLines = 1)
                 if (exit != null)
                     Text(
-                        stringResource(
-                            if (inline) R.string.work_inline_exit else R.string.work_command_exit,
-                            exit,
-                        ),
-                        style = meta,
-                        color = if (inline && failed) RiverPilotPalette.error else tint,
+                        stringResource(R.string.work_command_exit, exit),
+                        style =
+                            MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace
+                            ),
+                        color = tint,
                     )
-                Icon(
-                    Icons.Filled.KeyboardArrowDown,
-                    null,
-                    Modifier.size(if (inline) 16.dp else 20.dp).rotate(if (expanded) 180f else 0f),
-                    tint = tint,
-                )
+                StepChevron(expanded, tint)
             }
-        val bytes = tool.outputBytes ?: 0
-        var read by remember(item, bytes) { mutableStateOf<String?>(null) }
-        val output = tool.output ?: read
-        if (expanded) {
-            if (inline) {
-                if (singleEdit == null) {
-                    if (command)
-                        HorizontalDivider(thickness = 0.5.dp, color = RiverPilotPalette.border)
+        }
+        // Outside the inset only while closed, when it draws nothing but keeps what was read.
+        Column(
+            if (inline && expanded)
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .padding(top = if (body) 12.dp else 0.dp, bottom = 12.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(RiverPilotPalette.colors.code)
+            else if (expanded) Modifier.padding(top = 4.dp) else Modifier,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            val bytes = tool.outputBytes ?: 0
+            var read by remember(item, bytes) { mutableStateOf<String?>(null) }
+            val output = tool.output ?: read
+            if (expanded) {
+                if (inline) {
                     for (preview in previews) {
                         when {
                             command && preview.label == "command" ->
@@ -743,7 +557,8 @@ internal fun ToolDetailContent(
                                     Text(
                                         "$ " + preview.lines.joinToString("\n") { it.text },
                                         Modifier.fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                            .padding(horizontal = 12.dp)
+                                            .padding(top = 10.dp, bottom = 6.dp),
                                         style = MaterialTheme.typography.bodySmall,
                                         fontFamily = FontFamily.Monospace,
                                         color = RiverPilotPalette.primaryText,
@@ -764,37 +579,66 @@ internal fun ToolDetailContent(
                                     tool.outputBytes == null))
                     )
                         Note(stringResource(R.string.chat_work_preview))
+                } else {
+                    for ((name, value) in remember(tool.arguments) { tool.fields() }) {
+                        key(name) { ToolField(name, value) }
+                    }
                 }
-            } else {
-                for ((name, value) in remember(tool.arguments) { tool.fields() }) {
-                    key(name) { ToolField(name, value) }
-                }
+                // An edit preview describes the request, not the outcome. Even refused edits
+                // complete.
+                output
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let {
+                        ToolField(
+                            stringResource(R.string.work_output).takeUnless { inline && command },
+                            it,
+                            Modifier.testTag("tool-output-$item"),
+                            failed = inline && failed,
+                        )
+                    }
             }
-            // An edit preview describes the request, not the outcome. Even refused edits complete.
-            output
-                ?.takeIf { it.isNotEmpty() }
-                ?.let {
-                    ToolField(
-                        stringResource(R.string.work_output).takeUnless { inline && command },
-                        it,
-                        Modifier.testTag("tool-output-$item"),
-                        failed = inline && failed,
-                    )
-                }
+            // A header cuts each argument string at 1 KiB.
+            if (headerCut) {
+                Text(
+                    stringResource(R.string.work_arguments_preview),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            // A header carries the call without its output, which is read when the reader asks for
+            // it.
+            if (tool.output == null && bytes > 0)
+                key(item, bytes) { readMore(bytes, expanded) { read = it } }
+            if (step.isToolInFlight && (expanded || !inline)) cancel()
         }
-        // A header cuts each argument string at 1 KiB.
-        if (headerCut) {
-            Text(
-                stringResource(R.string.work_arguments_preview),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        // A header carries the call without its output, which is read when the reader asks for it.
-        if (tool.output == null && bytes > 0)
-            key(item, bytes) { readMore(bytes, expanded) { read = it } }
-        if (step.isToolInFlight && (expanded || !inline)) cancel()
     }
+}
+
+/** How a command ended: what it took, and its exit status once the reader opens it. */
+@Composable
+private fun CommandEnd(step: Item, expanded: Boolean, exit: Int?, failed: Boolean) {
+    if (step.isToolInFlight) {
+        CircularProgressIndicator(
+            Modifier.size(12.dp),
+            color = RiverPilotPalette.muted,
+            strokeWidth = 1.5.dp,
+        )
+        return
+    }
+    val duration =
+        remember(step.at, step.doneAt) { TurnReading.commandDuration(step.at, step.doneAt) }
+    val text =
+        when {
+            exit != null && expanded -> stringResource(R.string.work_inline_exit, exit)
+            failed -> stringResource(R.string.work_failed)
+            else -> duration ?: return
+        }
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+        color = if (failed) RiverPilotPalette.error else RiverPilotPalette.muted,
+        maxLines = 1,
+    )
 }
 
 /**
@@ -870,24 +714,26 @@ private fun ToolField(
     failed: Boolean = false,
 ) {
     var showAll by rememberSaveable(label) { mutableStateOf(false) }
+    // Output mostly ends in a line break, which would stand as an empty line under it.
+    val whole = remember(value) { value.trimEnd().ifEmpty { value } }
     val preview =
-        remember(value) {
-            if (value.length <= 1200) null
-            else value.take(1200).let { it.substringBeforeLast('\n', it).ifBlank { it } }
+        remember(whole) {
+            if (whole.length <= 1200) null
+            else whole.take(1200).let { it.substringBeforeLast('\n', it).ifBlank { it } }
         }
     Column(
         modifier
             .fillMaxWidth()
             .then(
-                if (label == null) Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
-                else Modifier
-            )
-            .background(
-                if (label == null) ConversationColors.panel
-                else MaterialTheme.colorScheme.surfaceContainer,
-                RoundedCornerShape(8.dp),
-            )
-            .padding(10.dp),
+                // A command's output follows it in the same inset.
+                if (label == null) Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                else
+                    Modifier.background(
+                            MaterialTheme.colorScheme.surfaceContainer,
+                            RoundedCornerShape(8.dp),
+                        )
+                        .padding(10.dp)
+            ),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (label != null)
@@ -898,7 +744,7 @@ private fun ToolField(
             )
         SelectionContainer {
             Text(
-                if (showAll || preview == null) value else preview,
+                if (showAll || preview == null) whole else preview,
                 color =
                     if (failed) RiverPilotPalette.error
                     else if (label == null) RiverPilotPalette.muted

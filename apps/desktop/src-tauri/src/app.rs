@@ -2501,6 +2501,7 @@ async fn transcript_range(
     from: Option<i64>,
     through: Option<i64>,
     item: Option<String>,
+    lean: Option<bool>,
 ) -> Result<Value, String> {
     handle(
         &hub,
@@ -2509,6 +2510,7 @@ async fn transcript_range(
             from,
             through,
             item,
+            lean: lean.unwrap_or(true),
         },
     )
     .await

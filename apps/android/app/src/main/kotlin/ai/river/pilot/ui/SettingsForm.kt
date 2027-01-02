@@ -28,7 +28,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -54,7 +53,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -297,24 +295,8 @@ private fun AboutSection(updates: @Composable () -> Unit, onLicenses: () -> Unit
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        PublisherPage(stringResource(R.string.settings_privacy), BuildConfig.PRIVACY_URL, "privacy-policy")
-        PublisherPage(stringResource(R.string.settings_support), BuildConfig.SUPPORT_URL, "support")
+        PublisherPages()
     }
-}
-
-@Composable
-internal fun PublisherPage(label: String, url: String, tag: String) {
-    if (url.isEmpty()) return
-    val handler = LocalUriHandler.current
-    var failed by remember(url) { mutableStateOf(false) }
-    SettingsDivider()
-    SettingsRow(Modifier.testTag(tag).clickable(role = Role.Button) {
-        failed = runCatching { handler.openUri(url) }.isFailure
-    }) {
-        Text(label, Modifier.weight(1f))
-        Icon(ThreadGlyph.Link.image, null, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
-    }
-    if (failed) SelectionContainer { Caption(url, Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
 }
 
 @Composable

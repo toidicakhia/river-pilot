@@ -2,8 +2,9 @@
 # Builds the release River Pilot.app on an Apple silicon Mac, unsigned, laid out as
 # scripts/release.sh signs it, and the Linux release assets beside it:
 #
-#   <out>/River Pilot.app   with the Linux daemons and THIRD-PARTY-NOTICES.txt
-#                     in Contents/Resources
+#   <out>/River Pilot.app   with THIRD-PARTY-NOTICES.txt in Contents/Resources
+#                     (remote Linux daemons are fetched on demand and minisign-verified
+#                     so River-Pilot.dmg stays under Chrome Safe Browsing's 50 MiB limit)
 #   <out>/linux/...   (scripts/build-linux-assets.sh)
 #
 # Usage: scripts/build-macos-app.sh [--linux-assets <dir>] <out-dir>
@@ -84,19 +85,23 @@ fi
 # The notices that script wrote, which the app's binaries embed too
 # (crates/installer/build.rs).
 export RIVER_PILOT_THIRD_PARTY_NOTICES="$linux_assets/THIRD-PARTY-NOTICES.txt"
+# Size optimization (`opt-level = "s"`, no LTO, default codegen-units, unstripped)
+# keeps River-Pilot.dmg comfortably below Chrome Safe Browsing's 50 MiB analysis
+# limit while compiling faster than opt-level=3 and keeping full symbol tables
+# intact for native macOS crash symbolication.
+export CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}"
 cargo build --release --locked -p river-pilot-installer
 
 target=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 pnpm=(npx --yes "$(node -p 'require("./apps/desktop/package.json").packageManager')")
-config=$(python3 - "$RIVER_PILOT_VERSION" "$linux_assets/daemon/" <<'PY'
+config=$(python3 - "$RIVER_PILOT_VERSION" <<'PY'
 import json, sys
-version, daemons = sys.argv[1:]
+(version,) = sys.argv[1:]
 print(json.dumps({
     "version": version,
     "identifier": "ai.river.pilot",
     "bundle": {
         "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-        "resources": {daemons: "daemon/"},
     },
 }))
 PY
@@ -125,9 +130,10 @@ xcrun actool "$root/apps/desktop/src-tauri/icons/Pilot.icon" \
 # Where the app's About page reads it (apps/desktop/src-tauri/src/licenses.rs).
 install -m 0644 "$linux_assets/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 install -m 0755 "$target/release/river-pilot-installer" "$app/Contents/MacOS/river-pilot-installer"
-for platform in linux-aarch64 linux-x86_64; do
-  [ -x "$app/Contents/Resources/daemon/$platform/river-pilot-daemon" ] || { echo "River Pilot.app is missing the $platform daemon" >&2; exit 1; }
-done
+if [ -e "$app/Contents/Resources/daemon" ]; then
+  echo "River Pilot.app must not bundle remote Linux daemons under Contents/Resources/daemon" >&2
+  exit 1
+fi
 for file in "$app/Contents/MacOS/river-pilot" "$app/Contents/MacOS/river-pilot-installer"; do
   grep -aqF 'THIRD-PARTY SOFTWARE IN THIS BUILD' "$file" || { echo "$file embeds no third-party notices" >&2; exit 1; }
 done

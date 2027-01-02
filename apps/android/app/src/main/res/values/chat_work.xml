@@ -13,5 +13,10 @@
         <item quantity="other">%1$d searches</item>
     </plurals>
     <string name="work_command_exit">Exit %1$d</string>
+    <string name="work_failed">Failed</string>
+    <plurals name="work_failed_count">
+        <item quantity="one">%1$d failed</item>
+        <item quantity="other">%1$d failed</item>
+    </plurals>
     <string name="work_inline_exit">exit %1$d</string>
 </resources>
